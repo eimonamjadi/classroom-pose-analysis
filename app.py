@@ -86,10 +86,12 @@ def on_reset(frame):
 
 # ------------------------------------------------------------------ running a job
 def to_h264(src: Path, dst: Path) -> Path:
-    """Browsers can't play OpenCV's mp4v; re-encode with ffmpeg when available."""
+    """Browsers can't play OpenCV's mp4v: re-encode to H.264 (max 1280 px wide) for the page when ffmpeg exists."""
     if shutil.which("ffmpeg"):
-        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-c:v", "libx264", "-preset", "fast",
-                            "-crf", "26", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dst)])
+        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+                            "-vf", "scale='min(1280,iw)':-2",  # light preview for the page; the zip keeps full size
+                            "-c:v", "libx264", "-preset", "fast", "-crf", "27", "-profile:v", "high", "-level", "4.1",
+                            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dst)])
         if r.returncode == 0:
             return dst
     return src
@@ -181,7 +183,8 @@ def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_
     job = JOBS / f"{time.strftime('%Y%m%d-%H%M%S')}_{re.sub(r'[^A-Za-z0-9_-]+', '_', stem)[:40]}"
     out = job / "outputs"
     out.mkdir(parents=True, exist_ok=True)
-    src = job / ("input" + Path(video).suffix.lower())
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem)[:60] or "video"
+    src = job / (safe_stem + Path(video).suffix.lower())   # outputs are named after the uploaded video
     try:
         os.link(video, src)        # keep the upload with the job (no copy when on the same disk)
     except OSError:
