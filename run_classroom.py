@@ -34,7 +34,7 @@ import sys
 import time
 import warnings
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Optional
@@ -90,6 +90,23 @@ SEAT_CLAIM_WINDOW_SEC = 180.0      # a newcomer can be merged into a missing ID 
 DRIFT_SIM = 0.80                   # refresh below this sim to its own gallery = "appearance drift": logged, not merged
 MIN_CROP_PX = 16                   # don't embed crops smaller than this (either side)
 MIN_ID_SEC = 1.0                   # summary also counts stable IDs visible at least this long (filters blips)
+
+# --- roster mode: learn the people in the whole video first, then number them (two passes) ---
+IDENTITY_MODE = "roster"           # "roster" (two passes, uses the whole video) | "online" (decides frame by frame)
+ROSTER_SAMPLE_SEC = 0.5            # pass 1 keeps an appearance sample (SigLIP + clothing colours) per track this often
+TRACKLET_GAP_SEC = 0.5             # a tracker ID that disappears longer than this and comes back = a new tracklet
+SPLIT_SIM = 0.80                   # cut a tracklet whose earlier and later parts look this different (tracker swap) ...
+SPLIT_OVERLAP = 0.15               # ... but only where another person's box covered it (swaps happen at crossings)
+HANDOFF_SEC = 3.0                  # tracklet B starting <= this long after A ended ...
+HANDOFF_BODY = 1.0                 # ... within this many body heights (image) of where A ended = a "handoff"
+ROSTER_SIM_HANDOFF = 0.85          # clothing similarity needed to join tracklets at a handoff
+ROSTER_SIM = 0.95                  # ... anywhere else (e.g. someone who left the frame and came back elsewhere)
+ROSTER_SIM_INFORMED = 0.92         # ... lowered to this when both people were seen next to >= ROSTER_MIN_CONTEMP others
+ROSTER_MIN_CONTEMP = 3             #   and all of those look clearly different from them (local check, see README)
+ROSTER_MARGIN = 0.03               # a join must beat the closest known-different person / rival candidate by this much
+ROSTER_WALK_MPS = 2.5              # never join tracklets that would need walking faster than this ...
+ROSTER_WALK_SLACK_M = 1.5          # ... plus this slack (floor positions are approximate)
+ROSTER_NEG_MIN_SEC = 0.5           # two tracks seen together this long = known-different people (for the local check)
 
 # --- raised hand ---
 HAND_UP_SEC = 0.5                  # wrist-above-nose AND elbow-above-shoulder must hold this long to be reported
@@ -467,6 +484,43 @@ def appearance_crop(frame: np.ndarray, box, kp_xy: np.ndarray, kp_conf: np.ndarr
     return frame[y1:y2, x1:x2]
 
 
+def color_signature(frame: np.ndarray, box, kp_xy: np.ndarray, kp_conf: np.ndarray) -> np.ndarray:
+    """Clothing colours, no head: a 15-bin histogram (12 hues + dark/mid/light for greys) of the torso (shoulders to
+    hips) and of the legs (hips to box bottom), central 60% of the box width. 30 values, each half sums to 1."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in box)
+    bh = max(y2 - y1, 1.0)
+
+    def mean_y(names, frac):
+        ys = [kp_xy[KP[k]][1] for k in names if kp_conf[KP[k]] > KP_CONF]
+        return float(np.mean(ys)) if ys else y1 + frac * bh
+
+    sh, hip = mean_y(("l_sh", "r_sh"), 0.2), mean_y(("l_hip", "r_hip"), 0.55)
+    if hip < sh + 0.1 * bh:
+        sh, hip = y1 + 0.2 * bh, y1 + 0.55 * bh
+    cx0, cx1 = int(max(0, x1 + 0.2 * (x2 - x1))), int(min(w, x2 - 0.2 * (x2 - x1)))
+    out = []
+    for a, b in ((sh, hip), (hip, y2)):
+        a, b = int(np.clip(a, 0, h)), int(np.clip(b, 0, h))
+        region = frame[a:b, cx0:cx1]
+        if region.shape[0] < 4 or region.shape[1] < 4:
+            out.append(np.zeros(15, np.float32))
+            continue
+        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(np.int32)
+        chroma = (hsv[:, 1] >= 60) & (hsv[:, 2] >= 50)
+        bins = np.where(chroma, (hsv[:, 0] * 12) // 180, 12 + np.minimum(hsv[:, 2] // 86, 2))
+        hist = np.bincount(bins, minlength=15)[:15].astype(np.float32)
+        out.append(hist / max(float(hist.sum()), 1.0))
+    return np.concatenate(out)
+
+
+def color_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Histogram intersection (0..1), averaged over the torso/legs halves present in both signatures."""
+    sims = [float(np.minimum(a[k:k + 15], b[k:k + 15]).sum()) for k in (0, 15)
+            if a[k:k + 15].sum() > 0 and b[k:k + 15].sum() > 0]
+    return float(np.mean(sims)) if sims else float("nan")
+
+
 def occlusion_fraction(xyxy: np.ndarray, others: Optional[np.ndarray] = None) -> np.ndarray:
     """For each box: max fraction of its area covered by any other box. `others` (e.g. all confident detections,
     tracked or not) defaults to xyxy itself; a box in `others` that is (nearly) identical to the query is itself."""
@@ -525,6 +579,42 @@ class Identity:
         return best[0] if best is not None and best[1] >= SEAT_DWELL_SEC else None
 
 
+def track_seat(ident: Identity, xy: np.ndarray, t: float) -> None:
+    """Update an identity with its smoothed floor position: last position, whether it is standing/sitting still
+    (within SEAT_RADIUS for SEAT_DWELL_SEC) and the dwell time per seat (the longest-held one = home seat)."""
+    xy = np.asarray(xy, dtype=np.float64)
+    ident.floor = xy
+    if ident.entry_floor is None:
+        ident.entry_floor = xy.copy()
+    h = ident.pos_hist
+    h.append((t, xy))
+    while h and t - h[0][0] > SEAT_DWELL_SEC:
+        h.popleft()
+    dt = 0.0 if ident.last_floor_t is None else min(t - ident.last_floor_t, 1.0)
+    ident.last_floor_t = t
+    ident.still_at = None
+    if t - h[0][0] >= 0.9 * SEAT_DWELL_SEC:
+        pts = np.array([p for _, p in h])
+        med = np.median(pts, axis=0)
+        if float(np.max(np.linalg.norm(pts - med, axis=1))) <= SEAT_RADIUS:
+            ident.still_at = med
+            if not any(np.linalg.norm(st[0] - med) <= SEAT_RADIUS for st in ident.seats):
+                add_dwell(ident, med, SEAT_DWELL_SEC)  # credit the whole stillness window once
+            else:
+                add_dwell(ident, med, dt)
+
+
+def add_dwell(ident: Identity, center: np.ndarray, dwell: float) -> None:
+    for st in ident.seats:
+        if np.linalg.norm(st[0] - center) <= SEAT_RADIUS:
+            total = st[1] + dwell
+            if total > 0:
+                st[0] = (st[0] * st[1] + center * dwell) / total
+            st[1] = total
+            return
+    ident.seats.append([np.asarray(center, dtype=np.float64).copy(), dwell])
+
+
 class IdentityManager:
     """Maps raw tracker IDs to stable anonymous IDs.
 
@@ -549,6 +639,10 @@ class IdentityManager:
         self.remaps: list[dict] = []
         self.events: list[dict] = []           # identity_new / identity_remap / appearance_drift
         self.merged: dict[int, int] = {}       # stable ID -> stable ID it was later merged into
+        self.record_samples = False            # roster mode: keep appearance samples for the whole video
+        self.samples: list[tuple] = []         # (frame, raw_id, embedding fp16, colour signature, bad crop)
+        self.last_sample_t: dict[int, float] = {}
+        self.raw_last_seen: dict[int, float] = {}
 
     # ---- helpers ----
     def _gallery_update(self, ident: Identity, emb: np.ndarray) -> None:
@@ -602,20 +696,9 @@ class IdentityManager:
         into.last_embed_t = t
         into.pos_hist, into.still_at, into.last_floor_t = young.pos_hist, young.still_at, young.last_floor_t
         for center, dwell in young.seats:
-            self._add_dwell(into, center, dwell)
+            add_dwell(into, center, dwell)
         if emb is not None:
             self._gallery_update(into, emb)
-
-    @staticmethod
-    def _add_dwell(ident: Identity, center: np.ndarray, dwell: float) -> None:
-        for s in ident.seats:
-            if np.linalg.norm(s[0] - center) <= SEAT_RADIUS:
-                total = s[1] + dwell
-                if total > 0:
-                    s[0] = (s[0] * s[1] + center * dwell) / total
-                s[1] = total
-                return
-        ident.seats.append([np.asarray(center, dtype=np.float64).copy(), dwell])
 
     # ---- per-frame update ----
     def update(self, frame_idx: int, t: float, frame: np.ndarray, raw_ids: np.ndarray, xyxy: np.ndarray,
@@ -644,6 +727,17 @@ class IdentityManager:
         refresh_idx = [i for i in range(n) if sids[i] >= 0 and not bad[i] and self.ids[sids[i]].provisional_until <= t
                        and t - self.ids[sids[i]].last_embed_t >= EMBED_REFRESH_SEC]
         want = new_idx + pending_idx + refresh_idx
+        sample_due: set[int] = set()
+        if self.record_samples:  # roster mode: an appearance sample per tracker ID every ROSTER_SAMPLE_SEC (any crop)
+            for i in range(n):
+                raw = int(raw_ids[i])
+                back = t - self.raw_last_seen.get(raw, -1e9) > TRACKLET_GAP_SEC   # (re)started: sample at once
+                since = t - self.last_sample_t.get(raw, -1e9)
+                if back or since >= ROSTER_SAMPLE_SEC or (since >= 0.5 * ROSTER_SAMPLE_SEC and i in want):
+                    sample_due.add(i)
+                self.raw_last_seen[raw] = t
+            chosen = set(want)
+            want += [i for i in sorted(sample_due) if i not in chosen]
         crops, owners = [], []
         for i in want:
             c = appearance_crop(frame, xyxy[i], kp_xy[i], kp_conf[i])
@@ -652,6 +746,13 @@ class IdentityManager:
                 owners.append(i)
         embs = self.embedder.embed(crops)
         emb_of = {i: embs[k] for k, i in enumerate(owners)}
+        for i in sorted(sample_due):
+            e = emb_of.get(i)
+            if e is not None:
+                raw = int(raw_ids[i])
+                self.last_sample_t[raw] = t
+                self.samples.append((frame_idx, raw, e.astype(np.float16),
+                                     color_signature(frame, xyxy[i], kp_xy[i], kp_conf[i]), bool(bad[i])))
 
         # ---- gallery refresh (skip if the crop no longer looks like this ID: possible swap) ----
         for i in refresh_idx:
@@ -790,33 +891,358 @@ class IdentityManager:
 
     def set_floor(self, sid: int, xy: np.ndarray, t: float) -> None:
         """Record the smoothed floor position; detects standing/sitting still and accumulates seat dwell time."""
-        ident = self.ids[sid]
-        xy = np.asarray(xy, dtype=np.float64)
-        ident.floor = xy
-        if ident.entry_floor is None:
-            ident.entry_floor = xy.copy()
-        h = ident.pos_hist
-        h.append((t, xy))
-        while h and t - h[0][0] > SEAT_DWELL_SEC:
-            h.popleft()
-        dt = 0.0 if ident.last_floor_t is None else min(t - ident.last_floor_t, 1.0)
-        ident.last_floor_t = t
-        ident.still_at = None
-        if t - h[0][0] >= 0.9 * SEAT_DWELL_SEC:
-            pts = np.array([p for _, p in h])
-            med = np.median(pts, axis=0)
-            if float(np.max(np.linalg.norm(pts - med, axis=1))) <= SEAT_RADIUS:
-                ident.still_at = med
-                if not any(np.linalg.norm(s[0] - med) <= SEAT_RADIUS for s in ident.seats):
-                    self._add_dwell(ident, med, SEAT_DWELL_SEC)  # credit the whole stillness window once
-                else:
-                    self._add_dwell(ident, med, dt)
+        track_seat(self.ids[sid], xy, t)
 
     def resolve(self, sid: int) -> int:
         """Final stable ID after all merges (merges can chain)."""
         while sid in self.merged:
             sid = self.merged[sid]
         return sid
+
+
+# =====================================================================================================
+# Roster identity (two-pass mode): learn who is in the whole video, then number them
+# =====================================================================================================
+REC_COLS = (["frame", "raw_id", "online_id", "x1", "y1", "x2", "y2", "conf", "floor_x_raw", "floor_y_raw",
+             "anchor_x", "anchor_y", "anchor_mode", "occluded_frac", "truncated", "provisional"]
+            + [f"kp{k}_{c}" for k in range(17) for c in ("x", "y", "conf")])
+RC = {c: i for i, c in enumerate(REC_COLS)}
+ANCHOR_MODES = ("ankle", "hip", "box")
+
+
+def save_identity_data(path: Path, p1: dict, signature: str, fps: float, W: int, H: int) -> None:
+    """Everything pass 1 produced (detections, appearance samples, online identity decisions), so the identity step
+    and pass 2 can be re-run without detecting again (--reuse-detections, tools/roster_offline.py)."""
+    np.savez(path, rec=p1["rec"], rec_cols=np.array(REC_COLS), sample_frame=p1["s_frame"].astype(np.int64),
+             sample_raw=p1["s_raw"].astype(np.int64), sample_emb=p1["s_emb"].astype(np.float16),
+             sample_color=p1["s_col"].astype(np.float32), sample_bad=p1["s_bad"].astype(bool), fps=fps,
+             size=np.array([W, H]), n_frames=p1["n_frames"], signature=signature,
+             online=json.dumps(p1["online"], default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)),
+             tracker_desc=p1["tracker_desc"], pass1_sec=p1["pass1_sec"])
+
+
+def load_identity_data(path: Path, signature: Optional[str] = None) -> Optional[dict]:
+    """Identity data saved by save_identity_data; None if it was made with another detection signature."""
+    d = np.load(path)
+    if list(d["rec_cols"]) != REC_COLS:
+        return None
+    if signature is not None and ("signature" not in d.files or str(d["signature"]) != signature):
+        return None
+    get = lambda k, default: d[k] if k in d.files else default  # noqa: E731  (files written by older versions)
+    online = json.loads(str(get("online", "{}")))
+    online["merged"] = {int(k): int(v) for k, v in online.get("merged", {}).items()}
+    for k, v in dict(events=[], remaps=[], seat_candidates={}, siglip_forward_passes=0, siglip_crops=0,
+                     raw_ids=len(np.unique(d["rec"][:, RC["raw_id"]]))).items():
+        online.setdefault(k, v)
+    n_frames = int(get("n_frames", d["rec"][:, RC["frame"]].max() + 1 if len(d["rec"]) else 0))
+    return dict(rec=d["rec"].copy(), n_frames=n_frames, pass1_sec=float(get("pass1_sec", 0.0)),
+                tracker_desc=str(get("tracker_desc", "?")), s_frame=d["sample_frame"], s_raw=d["sample_raw"],
+                s_emb=d["sample_emb"], s_col=d["sample_color"], s_bad=d["sample_bad"], online=online,
+                fps=float(d["fps"]), reused=True)
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    return v / (np.linalg.norm(v, axis=-1, keepdims=True) + 1e-12)
+
+
+@dataclass
+class Tracklet:
+    """A piece of one tracker ID: continuous (gaps <= TRACKLET_GAP_SEC) and, as far as we can tell, one person."""
+    tid: int
+    raw: int
+    rows: np.ndarray                    # indices into the detection records, frame order
+    samples: np.ndarray                 # indices into the appearance samples, frame order
+    split_from: Optional[int] = None    # tracklet it was cut from (tracker swap)
+    f0: int = 0
+    f1: int = 0
+    emb_sum: Optional[np.ndarray] = None  # sum of the sample embeddings used for matching (clean crops preferred)
+    n_emb: int = 0
+    color: Optional[np.ndarray] = None
+    start_pt: Optional[np.ndarray] = None   # image ground point / body height / floor position at both ends
+    end_pt: Optional[np.ndarray] = None
+    start_h: float = 0.0
+    end_h: float = 0.0
+    start_floor: Optional[np.ndarray] = None
+    end_floor: Optional[np.ndarray] = None
+
+
+def _make_tracklets(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, fps: float) -> list[Tracklet]:
+    gap = max(1, int(round(TRACKLET_GAP_SEC * fps)))
+    fr, raw = rec[:, RC["frame"]].astype(np.int64), rec[:, RC["raw_id"]].astype(np.int64)
+    order = np.lexsort((fr, raw))
+    s_order = np.lexsort((smp_frame, smp_raw))
+    out: list[Tracklet] = []
+    if not len(order):
+        return out
+    bounds = np.flatnonzero(np.diff(raw[order])) + 1
+    for idx in np.split(order, bounds):
+        r = int(raw[idx[0]])
+        lo, hi = np.searchsorted(smp_raw[s_order], [r, r + 1])
+        s_idx = s_order[lo:hi]                       # this raw ID's samples, frame order
+        for piece in np.split(idx, np.flatnonzero(np.diff(fr[idx]) > gap) + 1):
+            a, b = np.searchsorted(smp_frame[s_idx], [fr[piece[0]], fr[piece[-1]] + 1])
+            out.append(Tracklet(tid=len(out), raw=r, rows=piece, samples=s_idx[a:b]))
+    return out
+
+
+def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarray, emb: np.ndarray,
+                 bad: np.ndarray) -> tuple[list[Tracklet], list[dict]]:
+    """Cut a tracklet where its appearance changes AND another person's box overlapped it (a tracker ID swap)."""
+    fr = rec[:, RC["frame"]].astype(np.int64)
+    occl = rec[:, RC["occluded_frac"]]
+    cuts: list[dict] = []
+    m = 3
+
+    def split(tr: Tracklet, depth: int) -> list[Tracklet]:
+        clean = tr.samples[~bad[tr.samples]]
+        if depth >= 4 or len(clean) < 2 * m:
+            return [tr]
+        cs = np.cumsum(emb[clean].astype(np.float64), axis=0)
+        best_k, best = None, 1.0
+        for k in range(m, len(clean) - m + 1):
+            a, b = cs[k - 1], cs[-1] - cs[k - 1]
+            sim = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+            if sim < best:
+                best_k, best = k, sim
+        if best_k is None or best >= SPLIT_SIM:
+            return [tr]
+        fa, fb = int(smp_frame[clean[best_k - 1]]), int(smp_frame[clean[best_k]])
+        win = tr.rows[(fr[tr.rows] >= fa) & (fr[tr.rows] <= fb)]
+        if not len(win) or float(occl[win].max()) < SPLIT_OVERLAP:
+            return [tr]                       # appearance changed with nobody close: pose/light, not a swap
+        f_cut = int(fr[win[int(np.argmax(occl[win]))]]) + 1
+        left, right = tr.rows[fr[tr.rows] < f_cut], tr.rows[fr[tr.rows] >= f_cut]
+        if not len(left) or not len(right):
+            return [tr]
+        sl, sr = tr.samples[smp_frame[tr.samples] < f_cut], tr.samples[smp_frame[tr.samples] >= f_cut]
+        cuts.append(dict(raw_id=tr.raw, frame=f_cut, similarity=round(best, 4)))
+        a = Tracklet(tid=-1, raw=tr.raw, rows=left, samples=sl, split_from=tr.split_from)
+        b = Tracklet(tid=-1, raw=tr.raw, rows=right, samples=sr, split_from=tr.split_from)
+        return split(a, depth + 1) + split(b, depth + 1)
+
+    out: list[Tracklet] = []
+    for tr in tracklets:
+        parts = split(tr, 0)
+        for p in parts:
+            if len(parts) > 1 and p.split_from is None:
+                p.split_from = tr.tid
+            p.tid = len(out)
+            out.append(p)
+    return out, cuts
+
+
+def _tracklet_features(tr: Tracklet, rec: np.ndarray, emb: np.ndarray, col: np.ndarray, bad: np.ndarray) -> None:
+    rows = tr.rows
+    tr.f0, tr.f1 = int(rec[rows[0], RC["frame"]]), int(rec[rows[-1], RC["frame"]])
+    clean = tr.samples[~bad[tr.samples]]
+    use = clean if len(clean) >= 2 else tr.samples
+    if len(use):
+        tr.emb_sum = emb[use].astype(np.float64).sum(axis=0)
+        tr.n_emb = len(use)
+        tr.color = col[use].mean(axis=0)
+    ground = rec[rows][:, [RC["anchor_x"], RC["anchor_y"]]].astype(np.float64)
+    height = (rec[rows, RC["y2"]] - rec[rows, RC["y1"]]).astype(np.float64)
+    floor = rec[rows][:, [RC["floor_x_raw"], RC["floor_y_raw"]]].astype(np.float64)
+    k = min(5, len(rows))
+    tr.start_pt, tr.end_pt = np.median(ground[:k], axis=0), np.median(ground[-k:], axis=0)
+    tr.start_h, tr.end_h = float(np.median(height[:k])), float(np.median(height[-k:]))
+    tr.start_floor, tr.end_floor = np.median(floor[:k], axis=0), np.median(floor[-k:], axis=0)
+
+
+def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, emb: np.ndarray, col: np.ndarray,
+                 bad: np.ndarray, fps: float) -> tuple[np.ndarray, list[Tracklet], np.ndarray, dict]:
+    """Group the tracklets of the whole video into people. Returns (final ID per detection record, tracklets,
+    final ID per tracklet, report). Final IDs are 1..K in order of first appearance.
+
+    Two tracklets can be the same person only if they were never seen in the same frame and the move between them
+    is walkable. Joins are made most-convincing-first:
+      - handoff (B starts <= HANDOFF_SEC after A ended, about where A ended): similarity >= ROSTER_SIM_HANDOFF;
+      - anywhere else: similarity >= ROSTER_SIM, or >= ROSTER_SIM_INFORMED when both were seen together with
+        >= ROSTER_MIN_CONTEMP other people (known to be different from them);
+      - always: similarity must beat, by ROSTER_MARGIN, how alike they look to people known to be different from
+        them, and no rival (someone known to be different from one of the two) may match nearly as well.
+    Similarity = cosine between the mean SigLIP clothing embeddings of the two groups."""
+    t_start = time.time()
+    tr0 = _make_tracklets(rec, smp_frame, smp_raw, fps)
+    tracklets, cuts = _split_swaps(tr0, rec, smp_frame, emb, bad)
+    for tr in tracklets:
+        _tracklet_features(tr, rec, emb, col, bad)
+    n = len(tracklets)
+    fr = rec[:, RC["frame"]].astype(np.int64)
+    f0 = np.array([t.f0 for t in tracklets], np.int64)
+    f1 = np.array([t.f1 for t in tracklets], np.int64)
+
+    # ---- pairwise relations between tracklets ----
+    co = np.zeros((n, n), np.int64)                     # frames in which both were detected
+    ov = (f0[:, None] <= f1[None, :]) & (f0[None, :] <= f1[:, None])
+    np.fill_diagonal(ov, False)
+    frames_of = [np.sort(fr[t.rows]) for t in tracklets]
+    for a, b in zip(*np.nonzero(np.triu(ov))):
+        co[a, b] = co[b, a] = len(np.intersect1d(frames_of[a], frames_of[b], assume_unique=True))
+    cannot = co > 0
+    raw = np.array([t.raw for t in tracklets], np.int64)
+    ep, sp = np.array([t.end_pt for t in tracklets]), np.array([t.start_pt for t in tracklets])
+    eh, sh = np.array([t.end_h for t in tracklets]), np.array([t.start_h for t in tracklets])
+    ef, sf = np.array([t.end_floor for t in tracklets]), np.array([t.start_floor for t in tracklets])
+    later = f0[None, :] > f1[:, None]                   # [a, b]: b starts after a ended
+    gap = (f0[None, :] - f1[:, None]) / fps
+    veto = later & (np.linalg.norm(sf[None, :, :] - ef[:, None, :], axis=2) > ROSTER_WALK_MPS * gap + ROSTER_WALK_SLACK_M)
+    near = np.linalg.norm(sp[None, :, :] - ep[:, None, :], axis=2) <= HANDOFF_BODY * np.maximum(
+        np.maximum(eh[:, None], sh[None, :]), 1.0)
+    ho = later & ~veto & (((gap <= HANDOFF_SEC) & near)
+                          | ((raw[:, None] == raw[None, :]) & (gap <= LOST_TRACK_BUFFER_SEC + 0.5)))
+    walk_veto, handoff = veto | veto.T, ho | ho.T
+    known_diff = co >= max(1, int(round(ROSTER_NEG_MIN_SEC * fps)))   # long enough together = different people
+
+    # ---- statistics for the report: different people vs the same person ----
+    has = np.array([t.n_emb > 0 for t in tracklets], bool)
+    U = np.zeros((n, emb.shape[1] if emb.ndim == 2 else 1))
+    for i, t in enumerate(tracklets):
+        if t.n_emb:
+            U[i] = _unit(t.emb_sum)
+    neg = [float(U[a] @ U[b]) for a, b in zip(*np.nonzero(np.triu(known_diff)))
+           if tracklets[a].n_emb >= 3 and tracklets[b].n_emb >= 3]
+    pos = []
+    for t in tracklets:
+        c = t.samples[~bad[t.samples]]
+        if len(c) >= 6:
+            h = len(c) // 2
+            pos.append(float(_unit(emb[c[:h]].astype(np.float64).sum(0)) @ _unit(emb[c[h:]].astype(np.float64).sum(0))))
+
+    # ---- agglomerative grouping with constraints ----
+    idx = [i for i in range(n) if has[i]]                # tracklets with appearance samples take part
+    k = len(idx)
+    members = [[i] for i in range(k)]
+    sums = np.array([tracklets[i].emb_sum for i in idx]) if k else np.zeros((0, U.shape[1]))
+    CL = (cannot | walk_veto)[np.ix_(idx, idx)]
+    KD = known_diff[np.ix_(idx, idx)]
+    HO = handoff[np.ix_(idx, idx)]
+    alive = np.ones(k, bool)
+    joins: list[dict] = []
+    C = _unit(sums) if k else sums
+    S = C @ C.T
+
+    def thresholds():
+        local = np.where(KD, S, -1.0).max(axis=1) if k else np.zeros(0)  # most similar known-different person
+        informed = KD.sum(axis=1) >= ROSTER_MIN_CONTEMP
+        base = np.where(informed[:, None] & informed[None, :], ROSTER_SIM_INFORMED, ROSTER_SIM)
+        thr = np.maximum(np.where(HO, ROSTER_SIM_HANDOFF, base), np.maximum(local[:, None], local[None, :]) + ROSTER_MARGIN)
+        return local, base, thr
+
+    def rivals(a: int, b: int) -> bool:
+        """Someone known to be different from a (or b) who matches b (or a) nearly as well as they match each other."""
+        s_ab = S[a, b]
+        ra = alive & KD[a] & ~CL[b] & (S[b] >= s_ab - ROSTER_MARGIN)
+        rb = alive & KD[b] & ~CL[a] & (S[a] >= s_ab - ROSTER_MARGIN)
+        ra[[a, b]] = rb[[a, b]] = False
+        return bool(ra.any() or rb.any())
+
+    while k:
+        local, base, thr = thresholds()
+        ok = np.triu(alive[:, None] & alive[None, :] & ~CL & (S >= thr), 1)
+        cand = np.argwhere(ok)
+        if not len(cand):
+            break
+        marg = S[ok] - thr[ok]
+        merged = False
+        for ci in np.argsort(-marg):
+            a, b = (int(v) for v in cand[ci])
+            s_ab = S[a, b]
+            if rivals(a, b):
+                continue
+            first_a = min(tracklets[idx[i]].f0 for i in members[a])
+            first_b = min(tracklets[idx[i]].f0 for i in members[b])
+            later_g = b if first_b > first_a else a
+            joins.append(dict(frame=int(max(first_a, first_b)),
+                              tracklets=sorted(int(idx[i]) for i in members[later_g]),
+                              into=int(idx[min(members[a] + members[b])]),
+                              similarity=round(float(s_ab), 4), threshold=round(float(thr[a, b]), 4),
+                              context="handoff" if HO[a, b] else ("informed" if base[a, b] < ROSTER_SIM else "return"),
+                              closest_known_different=round(float(max(local[a], local[b])), 4)))
+            members[a] += members[b]
+            members[b] = []
+            sums[a] += sums[b]
+            alive[b] = False
+            for M in (CL, KD, HO):
+                M[a] |= M[b]
+                M[:, a] = M[a]
+                M[a, a] = False
+                M[b] = False
+                M[:, b] = False
+            C[a] = _unit(sums[a])
+            S[a] = C @ C[a]
+            S[:, a] = S[a]
+            merged = True
+            break
+        if not merged:
+            break
+    members = [[idx[i] for i in m] for m in members]
+    groups = [m for m in members if m]
+
+    # near misses (pairs left apart that came closest to their threshold) for tuning
+    near_misses = []
+    if k:
+        local, base, thr = thresholds()
+        al = np.flatnonzero(alive)
+        for x in range(len(al)):
+            for y in range(x + 1, len(al)):
+                a, b = int(al[x]), int(al[y])
+                if not CL[a, b] and S[a, b] >= thr[a, b] - 0.05:
+                    near_misses.append(dict(
+                        a=int(min(members[a])), b=int(min(members[b])), similarity=round(float(S[a, b]), 4),
+                        threshold=round(float(thr[a, b]), 4), handoff=bool(HO[a, b]),
+                        reason="rival matches nearly as well" if S[a, b] >= thr[a, b] else "below threshold"))
+        near_misses.sort(key=lambda d: d["similarity"] - d["threshold"], reverse=True)
+
+    # ---- tracklets without any appearance sample (tiny boxes): join only at an unambiguous handoff ----
+    group_of = {}
+    for g, m in enumerate(groups):
+        for i in m:
+            group_of[i] = g
+    attached = 0
+    for i in range(n):
+        if has[i]:
+            continue
+        opts = {group_of[j] for j in np.flatnonzero(handoff[i]) if j in group_of}
+        opts = {g for g in opts if not any(cannot[i, j] or walk_veto[i, j] for j in groups[g])}
+        if len(opts) == 1:
+            g = opts.pop()
+            groups[g].append(i)
+            group_of[i] = g
+            attached += 1
+        else:
+            group_of[i] = len(groups)
+            groups.append([i])
+
+    # ---- final IDs by first appearance ----
+    order = sorted(range(len(groups)), key=lambda g: min(tracklets[i].f0 for i in groups[g]))
+    final_of_group = {g: r + 1 for r, g in enumerate(order)}
+    tr_final = np.array([final_of_group[group_of[i]] for i in range(n)], np.int64)
+    final = np.zeros(len(rec), np.int64)
+    for i, t in enumerate(tracklets):
+        final[t.rows] = tr_final[i]
+    for j in joins:
+        j["stable_id"] = int(tr_final[j["into"]])
+        j["t"] = round(j["frame"] / fps, 3)
+        del j["into"]
+    for nm in near_misses:
+        nm["a"], nm["b"] = int(tr_final[nm["a"]]), int(tr_final[nm["b"]])
+    near_misses = [nm for nm in near_misses if nm["a"] != nm["b"]][:20]
+
+    def q(v, p):
+        return round(float(np.percentile(v, p)), 4) if len(v) else None
+    report = dict(
+        people=len(groups), tracklets=n, tracker_ids=len({t.raw for t in tr0}),
+        swap_cuts=cuts, tracklets_without_samples=int((~has).sum()), attached_at_handoff=attached,
+        joins=joins, joins_by_context={c: sum(j["context"] == c for j in joins) for c in ("handoff", "informed", "return")},
+        different_people_similarity=dict(pairs=len(neg), median=q(neg, 50), p99=q(neg, 99), max=q(neg, 100)),
+        same_tracklet_halves_similarity=dict(tracklets=len(pos), p5=q(pos, 5), median=q(pos, 50)),
+        near_misses=near_misses,
+        thresholds=dict(handoff=ROSTER_SIM_HANDOFF, anywhere=ROSTER_SIM, informed=ROSTER_SIM_INFORMED,
+                        margin=ROSTER_MARGIN, split=SPLIT_SIM),
+        seconds=round(time.time() - t_start, 2),
+    )
+    return final, tracklets, tr_final, report
 
 
 # =====================================================================================================
@@ -1131,7 +1557,7 @@ def draw_annotations(frame: np.ndarray, people: list[dict], states: dict[int, Pe
 # =====================================================================================================
 KP_NAMES = ["nose", "l_eye", "r_eye", "l_ear", "r_ear", "l_shoulder", "r_shoulder", "l_elbow", "r_elbow",
             "l_wrist", "r_wrist", "l_hip", "r_hip", "l_knee", "r_knee", "l_ankle", "r_ankle"]
-TRACK_COLUMNS = (["frame", "t", "stable_id", "raw_id", "x1", "y1", "x2", "y2", "conf",
+TRACK_COLUMNS = (["frame", "t", "stable_id", "raw_id", "online_id", "tracklet", "x1", "y1", "x2", "y2", "conf",
                   "floor_x", "floor_y", "floor_x_raw", "floor_y_raw", "anchor_x", "anchor_y", "anchor_mode",
                   "speed_mps", "heading_deg", "dist_cum_m", "still", "dist_home_seat_m", "hand_raised",
                   "occluded_frac", "truncated", "provisional", "role", "behavior", "attuned_to_id", "appearance"]
@@ -1197,34 +1623,10 @@ def draw_skeleton_frame(frame: np.ndarray, people: list[dict], img_trails: dict[
     return canvas
 
 
-def postprocess_tracks(path: Path, idm: "IdentityManager") -> list[dict]:
-    """Apply late merges to the per-frame CSV and recompute dist_cum_m per final stable ID."""
-    with open(path, newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    for r in rows:
-        r["stable_id"] = str(idm.resolve(int(r["stable_id"])))
-    rows.sort(key=lambda r: (int(r["frame"]), int(r["stable_id"])))
-    anchor, last_t, dist = {}, {}, {}
-    for r in rows:
-        sid, t, xy = r["stable_id"], float(r["t"]), np.array([float(r["floor_x"]), float(r["floor_y"])])
-        if sid not in anchor or t - last_t[sid] > 1.0:
-            anchor[sid] = xy
-            dist.setdefault(sid, 0.0)
-        elif np.linalg.norm(xy - anchor[sid]) > MOVE_DEADBAND_M:
-            dist[sid] += float(np.linalg.norm(xy - anchor[sid]))
-            anchor[sid] = xy
-        last_t[sid] = t
-        r["dist_cum_m"] = f"{dist[sid]:.3f}"
-    with open(path, "w", newline="") as fh:
-        wr = csv.DictWriter(fh, fieldnames=TRACK_COLUMNS)
-        wr.writeheader()
-        wr.writerows(rows)
-    return rows
-
-
-def write_id_summary(rows: list[dict], idm: "IdentityManager", hands: "HandRaiseTracker", fps: float,
-                     memory: dict, path: Path) -> list[dict]:
-    """One row per stable ID with everything derivable from the per-frame data."""
+def write_id_summary(rows: list[dict], idents: dict[int, Identity], hand_events: list[dict], fps: float,
+                     memory: dict, path: Path, extra: dict[int, dict]) -> list[dict]:
+    """One row per stable ID with everything derivable from the per-frame data. `extra`: per-ID identity
+    bookkeeping (how many joins/remaps made the ID, tracklets, online IDs)."""
     by_sid: dict[str, list[dict]] = {}
     for r in rows:
         by_sid.setdefault(r["stable_id"], []).append(r)
@@ -1232,18 +1634,19 @@ def write_id_summary(rows: list[dict], idm: "IdentityManager", hands: "HandRaise
     out = []
     for sid_s, rs in sorted(by_sid.items(), key=lambda kv: int(kv[0])):
         sid = int(sid_s)
-        ident = idm.ids.get(sid)
+        ident = idents.get(sid)
+        ex = extra.get(sid, {})
         xy = np.array([[float(r["floor_x"]), float(r["floor_y"])] for r in rs])
         speed = np.array([float(r["speed_mps"]) for r in rs])
         home = ident.home_seat if ident is not None else None
         at_home = (np.linalg.norm(xy - home, axis=1) <= SEAT_RADIUS) if home is not None else np.zeros(len(rs), bool)
         roles = [r["role"] for r in rs if r["role"]]
         attn = [r["attuned_to_id"] for r in rs if r["attuned_to_id"]]
-        raises = [e for e in hands.events if e["type"] == "hand_raise_start" and idm.resolve(e["stable_id"]) == sid]
+        raises = [e for e in hand_events if e["type"] == "hand_raise_start" and e["stable_id"] == sid]
         row = dict(
             stable_id=sid, first_t=rs[0]["t"], last_t=rs[-1]["t"], visible_sec=round(len(rs) / fps, 2),
             frames=len(rs), raw_tracker_ids=" ".join(map(str, ident.raw_ids)) if ident else "",
-            remaps=sum(e["stable_id"] == sid for e in idm.remaps),
+            remaps=ex.get("joins", 0), tracklets=ex.get("tracklets", ""), online_ids=ex.get("online_ids", ""),
             total_distance_m=rs[-1]["dist_cum_m"],
             mean_speed_mps=round(float(speed.mean()), 3), p95_speed_mps=round(float(np.percentile(speed, 95)), 3),
             moving_sec=round(float((speed > MOVING_SPEED_MPS).sum()) / fps, 2),
@@ -1268,7 +1671,7 @@ def write_id_summary(rows: list[dict], idm: "IdentityManager", hands: "HandRaise
     return out
 
 
-def write_trajectory_maps(rows: list[dict], idm: "IdentityManager", calib: dict, first_frame: np.ndarray,
+def write_trajectory_maps(rows: list[dict], idents: dict[int, Identity], calib: dict, first_frame: np.ndarray,
                           out_dir: Path, stem: str) -> list[Path]:
     """Floor-plan trajectories, camera-view trajectories and a floor occupancy heatmap (PNG)."""
     by_sid: dict[int, list[dict]] = {}
@@ -1311,7 +1714,7 @@ def write_trajectory_maps(rows: list[dict], idm: "IdentityManager", calib: dict,
         s, e = radar.to_px(segs[0][0]), radar.to_px(segs[-1][-1])
         cv2.circle(img, s, 7, color, 2, cv2.LINE_AA)
         cv2.circle(img, e, 7, color, -1, cv2.LINE_AA)
-        home = idm.ids[sid].home_seat if sid in idm.ids else None
+        home = idents[sid].home_seat if sid in idents else None
         if home is not None:
             hp = radar.to_px(home)
             cv2.rectangle(img, (hp[0] - 10, hp[1] - 10), (hp[0] + 10, hp[1] + 10), color, 2)
@@ -1362,6 +1765,139 @@ def write_trajectory_maps(rows: list[dict], idm: "IdentityManager", calib: dict,
     return paths
 
 
+def detection_signature(video: Path, W: int, H: int, fps: float, max_frames: Optional[int]) -> str:
+    """Settings that change pass 1 (detection, tracking, online identities, appearance samples). Identity data saved
+    with the same signature can be reused (--reuse-detections); roster, radar, hands, VLM and output settings can
+    change freely."""
+    keys = ("POSE_MODEL", "DET_CONF", "DET_IMGSZ", "KP_CONF", "TRACKER", "TRACK_ACTIVATION_THRESHOLD",
+            "TRACK_HIGH_THRESH", "TRACK_MIN_IOU", "LOST_TRACK_BUFFER_SEC", "TRACK_MIN_FRAMES", "EMBED_CROP",
+            "EMBED_REFRESH_SEC", "GALLERY_EMA", "MIN_SIM", "MAX_DIST", "REMAP_WINDOW_SEC", "OCCLUDED_FRAC",
+            "EDGE_MARGIN_FRAC", "PENDING_SEC", "PENDING_RETEST_SEC", "LONG_ABSENCE_SEC", "LONG_MIN_SIM",
+            "SEAT_DWELL_SEC", "SEAT_RADIUS", "SEAT_MATCH_DIST", "SEAT_MIN_SIM", "SEAT_CLAIM_WINDOW_SEC", "DRIFT_SIM",
+            "MIN_CROP_PX", "ROSTER_SAMPLE_SEC", "TRACKLET_GAP_SEC", "HIP_TO_FLOOR", "RADAR_EMA_ALPHA")
+    sig = {k: globals()[k] for k in keys}
+    sig.update(video=video.name, size=[W, H], fps=round(fps, 3), max_frames=max_frames,
+               siglip=Path(SIGLIP_MODEL).name, rec_cols=len(REC_COLS))
+    return json.dumps(sig, sort_keys=True)
+
+
+def run_pass1(video: Path, cap, fps: float, W: int, H: int, max_frames: Optional[int], Hm: np.ndarray,
+              out_dir: Path, cache_dir: Path) -> dict:
+    """Pass 1: detect + track people, online stable identities, appearance samples. Returns the detection records
+    (REC_COLS), the samples and what the online identity layer decided."""
+    from ultralytics import YOLO
+    model = YOLO(POSE_MODEL)
+    imgsz = min(DET_IMGSZ, int(math.ceil(max(W, H) / 32) * 32))  # never upscale beyond native resolution
+    if TRACKER == "bytetrack":
+        tracker = ByteTrackAdapter(fps)
+        tracker_desc = f"bytetrack ({tracker.kind})"
+    elif TRACKER == "botsort_reid":
+        botsort_yaml = write_botsort_yaml(out_dir / "botsort_reid.yaml", fps)
+        tracker_desc = f"botsort_reid (ultralytics, {botsort_yaml})"
+    else:
+        raise ValueError(f"unknown TRACKER {TRACKER!r}")
+    log(f"[tracker] {tracker_desc}; pose imgsz={imgsz}")
+    embedder = AppearanceEmbedder(SIGLIP_MODEL)
+    log(f"[identity] SigLIP {SIGLIP_MODEL} on {embedder.device}")
+    idm = IdentityManager(embedder)
+    idm.record_samples = True          # cheap; lets either identity mode use (and reuse) this pass
+    smoother1 = FloorSmoother(RADAR_EMA_ALPHA)
+    rec_path = cache_dir / f"{video.stem}_detections.f32"
+    n_cols = len(REC_COLS)
+    log("[pass 1/2] detecting and tracking people")
+    frame_idx, t, t0 = 0, 0.0, time.time()
+    try:
+        with open(rec_path, "wb") as rec_fh:
+            while True:
+                if max_frames is not None and frame_idx >= max_frames:
+                    break
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                t = frame_idx / fps
+
+                # ---------------- detection + tracking (keypoints aligned 1:1 with tracks) ----------------
+                if TRACKER == "bytetrack":
+                    res = model(frame, conf=DET_CONF, imgsz=imgsz, verbose=False)[0]
+                    dets = sv.Detections.from_ultralytics(res)
+                    occluders = dets.xyxy[dets.confidence >= TRACK_HIGH_THRESH] if len(dets) else None
+                    kxy_all, kconf_all = keypoints_of(res)
+                    dets.data["kp_idx"] = np.arange(len(dets))
+                    dets = tracker.update(dets)
+                    kp_idx = np.asarray(dets.data.get("kp_idx", np.zeros(0, int)), dtype=int)  # empty -> no data
+                    kp_xy, kp_conf = kxy_all[kp_idx], kconf_all[kp_idx]
+                else:
+                    res = model.track(frame, persist=True, tracker=str(botsort_yaml), conf=DET_CONF, imgsz=imgsz,
+                                      verbose=False)[0]
+                    dets = sv.Detections.from_ultralytics(res)  # IDs + keypoints from the same results object
+                    kp_xy, kp_conf = keypoints_of(res)
+                    occluders = None  # Ultralytics returns tracked boxes only; occlusion is checked among those
+                    if dets.tracker_id is None:
+                        keep = np.zeros(len(dets), dtype=bool)
+                        dets.tracker_id = np.full(len(dets), -1, dtype=int)
+                    else:
+                        keep = dets.tracker_id >= 0
+                    dets, kp_xy, kp_conf = dets[keep], kp_xy[keep], kp_conf[keep]
+                raw_ids = dets.tracker_id.astype(int) if len(dets) else np.zeros(0, int)
+                xyxy = dets.xyxy.astype(np.float64)
+
+                # ---------------- floor + online stable identities ----------------
+                anchors, modes = estimate_ground_anchors(xyxy, kp_xy, kp_conf)
+                floor_raw = to_floor(Hm, anchors)
+                sids = idm.update(frame_idx, t, frame, raw_ids, xyxy, kp_xy, kp_conf, floor_raw, occluders)
+                for i, sid in enumerate(sids):
+                    idm.set_floor(int(sid), smoother1.update(int(sid), floor_raw[i], t), t)
+
+                # ---------------- record everything pass 2 needs ----------------
+                n = len(sids)
+                if n:
+                    block = np.zeros((n, n_cols), np.float32)
+                    block[:, RC["frame"]] = frame_idx
+                    block[:, RC["raw_id"]] = raw_ids
+                    block[:, RC["online_id"]] = sids
+                    block[:, RC["x1"]:RC["y2"] + 1] = xyxy
+                    block[:, RC["conf"]] = dets.confidence if dets.confidence is not None else 0.0
+                    block[:, RC["floor_x_raw"]:RC["floor_y_raw"] + 1] = floor_raw
+                    block[:, RC["anchor_x"]:RC["anchor_y"] + 1] = anchors
+                    block[:, RC["anchor_mode"]] = [ANCHOR_MODES.index(m) for m in modes]
+                    block[:, RC["occluded_frac"]] = occlusion_fraction(xyxy, occluders)
+                    block[:, RC["truncated"]] = truncated(xyxy, W, H)
+                    block[:, RC["provisional"]] = [idm.ids[int(sd)].provisional_until > t for sd in sids]
+                    block[:, RC["kp0_x"]:] = np.concatenate([kp_xy, kp_conf[..., None]], axis=2).reshape(n, 51)
+                    rec_fh.write(block.tobytes())
+
+                frame_idx += 1
+                if frame_idx % 50 == 0:
+                    el = time.time() - t0
+                    log(f"[progress] frame {frame_idx} t={t:.1f}s  {frame_idx / el:.2f} fps  people={n} "
+                        f"tracker IDs={len(idm.all_raw_ids)}")
+    except KeyboardInterrupt:
+        log(f"[pass 1/2] interrupted at frame {frame_idx}: finishing with the frames processed so far")
+    cap.release()
+    rec = np.fromfile(rec_path, dtype=np.float32).reshape(-1, n_cols)
+    rec_path.unlink()
+    pass1_sec = time.time() - t0
+    log(f"[pass 1/2] done: {frame_idx} frames, {len(rec)} detections, {len(idm.all_raw_ids)} tracker IDs "
+        f"in {pass1_sec:.0f}s")
+    ns = len(idm.samples)
+    return dict(
+        rec=rec, n_frames=frame_idx, pass1_sec=pass1_sec, tracker_desc=tracker_desc,
+        s_frame=np.array([x[0] for x in idm.samples], np.int64), s_raw=np.array([x[1] for x in idm.samples], np.int64),
+        s_emb=np.array([x[2] for x in idm.samples], np.float16).reshape(ns, -1),
+        s_col=np.array([x[3] for x in idm.samples], np.float32).reshape(ns, 30),
+        s_bad=np.array([x[4] for x in idm.samples], bool),
+        online=dict(merged={int(k): int(v) for k, v in idm.merged.items()}, events=idm.events, remaps=idm.remaps,
+                    raw_ids=len(idm.all_raw_ids),
+                    seat_candidates={str(k): d.best_seat_candidate for k, d in idm.ids.items() if d.best_seat_candidate},
+                    siglip_forward_passes=embedder.n_forward, siglip_crops=embedder.n_crops))
+
+
+def resolve_id(merged: dict[int, int], sid: int) -> int:
+    while sid in merged:
+        sid = merged[sid]
+    return sid
+
+
 # =====================================================================================================
 # Main
 # =====================================================================================================
@@ -1371,7 +1907,7 @@ def config_snapshot() -> dict:
 
 
 def main() -> int:
-    global TRACKER, VLM_ENABLED, SIGLIP_MODEL
+    global TRACKER, VLM_ENABLED, SIGLIP_MODEL, IDENTITY_MODE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--video", required=True)
     ap.add_argument("--out", default=None, help="output directory (default: output/<video stem>)")
@@ -1379,7 +1915,14 @@ def main() -> int:
     ap.add_argument("--calibrate", action="store_true", help="force interactive floor calibration")
     ap.add_argument("--max-seconds", type=float, default=None, help="process only the first N seconds")
     ap.add_argument("--tracker", choices=["bytetrack", "botsort_reid"], default=None, help=f"default: {TRACKER}")
+    ap.add_argument("--identity", choices=["roster", "online"], default=None,
+                    help=f"roster: learn the people from the whole video, then number them (two passes); "
+                         f"online: decide frame by frame (default: {IDENTITY_MODE})")
     ap.add_argument("--no-vlm", action="store_true", help="skip Gemini labeling")
+    ap.add_argument("--reuse-detections", action="store_true",
+                    help="reuse <out>/cache/<video>_identity_data.npz from an earlier run with the same detection "
+                         "settings: skips detection, re-runs the identity step and pass 2 (e.g. after changing "
+                         "roster or output settings)")
     ap.add_argument("--siglip", default=None, help=f"SigLIP model id or local dir (default: {SIGLIP_MODEL})")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
                     help="override a tunable constant for this run, e.g. --set MIN_SIM=0.88 (repeatable)")
@@ -1406,6 +1949,7 @@ def main() -> int:
     if overrides:
         log(f"[config] overrides: {overrides}")
     TRACKER = args.tracker or TRACKER
+    IDENTITY_MODE = args.identity or IDENTITY_MODE
     SIGLIP_MODEL = args.siglip or SIGLIP_MODEL
     if args.no_vlm:
         VLM_ENABLED = False
@@ -1433,28 +1977,26 @@ def main() -> int:
     calib = load_or_create_calibration(calib_path, first, args.calibrate)
     Hm = homography_from_calib(calib)
 
-    from ultralytics import YOLO
-    model = YOLO(POSE_MODEL)
-    imgsz = min(DET_IMGSZ, int(math.ceil(max(W, H) / 32) * 32))  # never upscale beyond native resolution
-    if TRACKER == "bytetrack":
-        tracker = ByteTrackAdapter(fps)
-        tracker_desc = f"bytetrack ({tracker.kind})"
-    elif TRACKER == "botsort_reid":
-        botsort_yaml = write_botsort_yaml(out_dir / "botsort_reid.yaml", fps)
-        tracker_desc = f"botsort_reid (ultralytics, {botsort_yaml})"
-    else:
-        raise ValueError(f"unknown TRACKER {TRACKER!r}")
-    log(f"[tracker] {tracker_desc}; pose imgsz={imgsz}")
-
-    embedder = AppearanceEmbedder(SIGLIP_MODEL)
-    log(f"[identity] SigLIP {SIGLIP_MODEL} on {embedder.device}")
-    idm = IdentityManager(embedder)
-    smoother = FloorSmoother(RADAR_EMA_ALPHA)
-    hands = HandRaiseTracker()
-    cache = StateCache(STATE_TTL_SEC)
-    motion = MotionTracker()
-    floor_trails: dict[int, deque] = {}
-    img_trails: dict[int, deque] = {}
+    cache_dir = out_dir / "cache"     # intermediate data (not needed to read the results)
+    cache_dir.mkdir(exist_ok=True)
+    data_path = cache_dir / f"{video.stem}_identity_data.npz"
+    signature = detection_signature(video, W, H, fps, max_frames)
+    p1 = None
+    if args.reuse_detections and data_path.exists():
+        p1 = load_identity_data(data_path, signature)
+        if p1 is None:
+            log(f"[pass 1/2] {data_path.name} was made with other detection settings: detecting again")
+        else:
+            cap.release()
+            fl = to_floor(Hm, p1["rec"][:, [RC["anchor_x"], RC["anchor_y"]]].astype(np.float64))  # current calibration
+            p1["rec"][:, RC["floor_x_raw"]], p1["rec"][:, RC["floor_y_raw"]] = fl[:, 0], fl[:, 1]
+            log(f"[pass 1/2] reusing {data_path.name}: {p1['n_frames']} frames, {len(p1['rec'])} detections")
+    if p1 is None:
+        p1 = run_pass1(video, cap, fps, W, H, max_frames, Hm, out_dir, cache_dir)
+        save_identity_data(data_path, p1, signature, fps, W, H)
+    t0 = time.time() - p1["pass1_sec"]
+    rec, n_frames, online = p1["rec"], p1["n_frames"], p1["online"]
+    tracker_desc = p1["tracker_desc"]
 
     labeler, vlm_status = None, "disabled (--no-vlm)" if args.no_vlm else ""
     if VLM_ENABLED:
@@ -1469,6 +2011,47 @@ def main() -> int:
         vlm_dir = out_dir / "vlm_keyframes"
         vlm_dir.mkdir(exist_ok=True)
 
+    # ================= identities for the whole video =================
+    merged = online["merged"]
+    online_final = np.array([resolve_id(merged, int(v)) for v in rec[:, RC["online_id"]]], np.int64)
+    tracklet_col = np.full(len(rec), -1, np.int64)
+    roster_report, mode_used, extra = None, IDENTITY_MODE, {}
+    final = online_final
+    if IDENTITY_MODE == "roster":
+        try:
+            final, tracklets, tr_final, roster_report = build_roster(
+                rec, p1["s_frame"], p1["s_raw"], p1["s_emb"].astype(np.float32), p1["s_col"], p1["s_bad"], fps)
+            for i, tr in enumerate(tracklets):
+                tracklet_col[tr.rows] = i
+            r = roster_report
+            log(f"[roster] {r['tracker_ids']} tracker IDs -> {r['tracklets']} tracklets "
+                f"({len(r['swap_cuts'])} cut at a likely ID swap) -> {r['people']} people "
+                f"(online mode: {len(set(online_final.tolist()))}); joins {r['joins_by_context']} in {r['seconds']}s")
+            for j in r["joins"]:
+                log(f"[roster] join at t={j['t']:.2f}s -> #{j['stable_id']} ({j['context']}): similarity "
+                    f"{j['similarity']:.3f} >= {j['threshold']:.3f}")
+            for i in np.unique(final):
+                trs = [k for k, g in enumerate(tr_final) if g == i]
+                extra[int(i)] = dict(joins=len(trs) - 1, tracklets=len(trs),
+                                     online_ids=" ".join(map(str, sorted(set(online_final[final == i].tolist())))))
+        except Exception as e:  # never lose a run because of the identity step: fall back to online IDs
+            log(f"[roster] failed ({type(e).__name__}: {e}); using the online IDs instead")
+            mode_used, final, roster_report = "online (roster failed)", online_final, None
+    if roster_report is None:
+        for i in np.unique(final):
+            extra[int(i)] = dict(joins=sum(resolve_id(merged, e["stable_id"]) == int(i) for e in online["remaps"]))
+
+    # ================= pass 2: final IDs -> radar, motion, hands, Gemini, videos, tables =================
+    log("[pass 2/2] drawing the videos and writing the tables with the final IDs")
+    cap = cv2.VideoCapture(str(video))
+    smoother = FloorSmoother(RADAR_EMA_ALPHA)
+    hands = HandRaiseTracker()
+    cache = StateCache(STATE_TTL_SEC)
+    motion = MotionTracker()
+    floor_trails: dict[int, deque] = {}
+    img_trails: dict[int, deque] = {}
+    idents: dict[int, Identity] = {}
+    seen_raw: set[int] = set()
     radar_h = int(round(H * RADAR_HEIGHT_FRAC)) // 2 * 2
     radar = FloorRadar(radar_extent(calib), W, radar_h)
     out_video = out_dir / f"{video.stem}_annotated.mp4"
@@ -1480,60 +2063,50 @@ def main() -> int:
     tracks_csv = open(tracks_path, "w", newline="")
     tw = csv.writer(tracks_csv)
     tw.writerow(TRACK_COLUMNS)
-
     keyframes: list[dict] = []
     vlm_events: list[dict] = []
     possible_swaps: list[dict] = []
     next_vlm_t = VLM_FIRST_SEC
-    frame_idx, t, t0 = 0, 0.0, time.time()
+    rec_frame = rec[:, RC["frame"]].astype(np.int64)
+    starts = np.searchsorted(rec_frame, np.arange(n_frames + 1))
+    duplicate_ids = 0
+    t2 = time.time()
+    rendered = 0
     try:
-        while True:
-            if max_frames is not None and frame_idx >= max_frames:
-                break
+        for frame_idx in range(n_frames):
             ok, frame = cap.read()
             if not ok:
+                log(f"[pass 2/2] video ended early at frame {frame_idx} (decoder); outputs stop there")
                 break
             t = frame_idx / fps
-
-            # ---------------- detection + tracking (keypoints aligned 1:1 with tracks) ----------------
-            if TRACKER == "bytetrack":
-                res = model(frame, conf=DET_CONF, imgsz=imgsz, verbose=False)[0]
-                dets = sv.Detections.from_ultralytics(res)
-                occluders = dets.xyxy[dets.confidence >= TRACK_HIGH_THRESH] if len(dets) else None
-                kxy_all, kconf_all = keypoints_of(res)
-                dets.data["kp_idx"] = np.arange(len(dets))
-                dets = tracker.update(dets)
-                kp_idx = np.asarray(dets.data.get("kp_idx", np.zeros(0, int)), dtype=int)  # empty -> no data
-                kp_xy, kp_conf = kxy_all[kp_idx], kconf_all[kp_idx]
-            else:
-                res = model.track(frame, persist=True, tracker=str(botsort_yaml), conf=DET_CONF, imgsz=imgsz,
-                                  verbose=False)[0]
-                dets = sv.Detections.from_ultralytics(res)  # IDs + keypoints from the same results object
-                kp_xy, kp_conf = keypoints_of(res)
-                occluders = None  # Ultralytics returns tracked boxes only; occlusion is checked among those
-                if dets.tracker_id is None:
-                    keep = np.zeros(len(dets), dtype=bool)
-                    dets.tracker_id = np.full(len(dets), -1, dtype=int)
-                else:
-                    keep = dets.tracker_id >= 0
-                dets, kp_xy, kp_conf = dets[keep], kp_xy[keep], kp_conf[keep]
-            raw_ids = dets.tracker_id.astype(int) if len(dets) else np.zeros(0, int)
-            xyxy = dets.xyxy.astype(np.float64)
-
-            # ---------------- floor + stable identities ----------------
-            anchors, modes = estimate_ground_anchors(xyxy, kp_xy, kp_conf)
-            floor_raw = to_floor(Hm, anchors)
-            sids = idm.update(frame_idx, t, frame, raw_ids, xyxy, kp_xy, kp_conf, floor_raw, occluders)
+            lo, hi = int(starts[frame_idx]), int(starts[frame_idx + 1])
+            R = rec[lo:hi]
+            fids = final[lo:hi]
+            xyxy = R[:, RC["x1"]:RC["y2"] + 1].astype(np.float64)
+            kp = R[:, RC["kp0_x"]:].reshape(-1, 17, 3).astype(np.float64)
+            kp_xy, kp_conf = kp[..., :2], kp[..., 2]
+            anchors = R[:, RC["anchor_x"]:RC["anchor_y"] + 1].astype(np.float64)
+            floor_raw = R[:, RC["floor_x_raw"]:RC["floor_y_raw"] + 1].astype(np.float64)
+            raw_ids = R[:, RC["raw_id"]].astype(np.int64)
+            if len(set(fids.tolist())) < len(fids):
+                duplicate_ids += 1
             positions: dict[int, np.ndarray] = {}
             moves: dict[int, tuple] = {}
-            for i, sid in enumerate(sids):
-                sid = int(sid)
+            for i, sid in enumerate(fids):
+                sid, raw = int(sid), int(raw_ids[i])
+                seen_raw.add(raw)
+                ident = idents.get(sid)
+                if ident is None:
+                    ident = idents[sid] = Identity(sid=sid, first_t=t, last_t=t, last_frame=frame_idx)
+                if raw not in ident.raw_ids:
+                    ident.raw_ids.append(raw)
+                ident.last_t, ident.last_frame = t, frame_idx
+                ident.frames_seen += 1
                 positions[sid] = smoother.update(sid, floor_raw[i], t)
-                idm.set_floor(sid, positions[sid], t)
+                track_seat(ident, positions[sid], t)
                 moves[sid] = motion.update(sid, positions[sid], t)
                 for trails, pt in ((floor_trails, positions[sid]), (img_trails, anchors[i])):
-                    dq = trails.setdefault(sid, deque())
-                    dq.append((t, np.asarray(pt, dtype=np.float64).copy()))
+                    trails.setdefault(sid, deque()).append((t, np.asarray(pt, dtype=np.float64).copy()))
             for trails in (floor_trails, img_trails):
                 for sid in list(trails):
                     while trails[sid] and t - trails[sid][0][0] > TRAIL_SEC:
@@ -1543,11 +2116,11 @@ def main() -> int:
 
             # ---------------- raised hands ----------------
             hand_up = {int(sid): hands.update(int(sid), hand_up_pose(kp_xy[i], kp_conf[i]), t, frame_idx)
-                       for i, sid in enumerate(sids)}
+                       for i, sid in enumerate(fids)}
             hands.expire_missing(set(hand_up), t, frame_idx)
 
-            people = [dict(sid=int(sids[i]), raw=int(raw_ids[i]), box=xyxy[i], kp_xy=kp_xy[i], kp_conf=kp_conf[i])
-                      for i in range(len(sids))]
+            people = [dict(sid=int(fids[i]), raw=int(raw_ids[i]), box=xyxy[i], kp_xy=kp_xy[i], kp_conf=kp_conf[i])
+                      for i in range(len(fids))]
 
             # ---------------- Gemini keyframe ----------------
             if labeler is not None and t >= next_vlm_t and people:
@@ -1573,90 +2146,102 @@ def main() -> int:
             # ---------------- render ----------------
             states = cache.fresh(positions.keys(), t)
             header = (f"t={t:6.2f}s  people={len(people)}  hands={sum(hand_up.values())}  "
-                      f"stable IDs={len(idm.ids)}  raw IDs={len(idm.all_raw_ids)}  remaps={len(idm.remaps)}")
+                      f"IDs={len(idents)}  tracker IDs={len(seen_raw)}  [{mode_used}]")
             top = draw_annotations(frame, people, states, hand_up, header)
             panel = radar.render(positions, hand_up, states, {k: list(v) for k, v in floor_trails.items()})
             writer.write(np.vstack([top, panel]))
             if skel_writer is not None:
                 skel_writer.write(draw_skeleton_frame(frame, people, {k: list(v) for k, v in img_trails.items()}, t))
 
-            occl = occlusion_fraction(xyxy, occluders) if len(people) else np.zeros(0)
-            trunc = truncated(xyxy, W, H) if len(people) else np.zeros(0, bool)
             for i, p in enumerate(people):
                 sid = p["sid"]
-                ident = idm.ids[sid]
+                ident = idents[sid]
                 fx, fy = positions[sid]
                 speed, heading, dist = moves[sid]
                 home = ident.home_seat
                 st = states.get(sid)
+                row = R[i]
                 kps = [f"{v:.1f}" if j < 2 else f"{v:.3f}"
                        for k in range(17) for j, v in enumerate((p["kp_xy"][k][0], p["kp_xy"][k][1], p["kp_conf"][k]))]
-                tw.writerow([frame_idx, f"{t:.3f}", sid, p["raw"], *(f"{v:.1f}" for v in p["box"]),
-                             f"{float(dets.confidence[i]):.3f}" if dets.confidence is not None else "",
+                tw.writerow([frame_idx, f"{t:.3f}", sid, p["raw"], int(online_final[lo + i]), int(tracklet_col[lo + i]),
+                             *(f"{v:.1f}" for v in p["box"]), f"{float(row[RC['conf']]):.3f}",
                              f"{fx:.3f}", f"{fy:.3f}", f"{floor_raw[i][0]:.3f}", f"{floor_raw[i][1]:.3f}",
-                             f"{anchors[i][0]:.1f}", f"{anchors[i][1]:.1f}", modes[i],
+                             f"{anchors[i][0]:.1f}", f"{anchors[i][1]:.1f}", ANCHOR_MODES[int(row[RC['anchor_mode']])],
                              f"{speed:.3f}", "" if math.isnan(heading) else f"{heading:.0f}", f"{dist:.3f}",
                              int(ident.still_at is not None),
                              f"{np.linalg.norm(positions[sid] - home):.3f}" if home is not None else "",
-                             int(hand_up[sid]), f"{occl[i]:.2f}", int(trunc[i]), int(ident.provisional_until > t),
+                             int(hand_up[sid]), f"{float(row[RC['occluded_frac']]):.2f}", int(row[RC["truncated"]]),
+                             int(row[RC["provisional"]]),
                              st.role if st else "", st.behavior if st else "",
                              st.attuned_to_id if st and st.attuned_to_id is not None else "",
                              st.appearance if st else "", *kps])
-
-            frame_idx += 1
-            if frame_idx % 50 == 0:
-                el = time.time() - t0
-                log(f"[progress] frame {frame_idx} t={t:.1f}s  {frame_idx / el:.2f} fps  people={len(people)} "
-                    f"stable={len(idm.ids)} raw={len(idm.all_raw_ids)} remaps={len(idm.remaps)}")
+            rendered += 1
+            if rendered % 100 == 0:
+                log(f"[render] frame {rendered} t={t:.1f}s  {rendered / (time.time() - t2):.1f} fps")
     finally:
         cap.release()
         writer.release()
         if skel_writer is not None:
             skel_writer.release()
         tracks_csv.close()
-        hands.close_all(frame_idx / fps, frame_idx)
-        rows = postprocess_tracks(tracks_path, idm)  # applies late merges, recomputes distance per final ID
+        hands.close_all(rendered / fps, rendered)
+        if duplicate_ids:
+            log(f"[warn] {duplicate_ids} frames showed the same ID on two people")
+        with open(tracks_path, newline="") as fh:
+            rows = list(csv.DictReader(fh))
         memory = labeler.memory if labeler else {}
         id_summary_path = out_dir / f"{video.stem}_id_summary.csv"
-        write_id_summary(rows, idm, hands, fps, memory, id_summary_path)
-        map_paths = write_trajectory_maps(rows, idm, calib, first, out_dir, video.stem) if rows else []
-        if idm.merged:  # keyframes: temporary IDs that were later merged into their final stable ID
-            for kf in keyframes:
-                for person in kf["people"]:
-                    person["id"] = idm.resolve(person["id"])
-                    if person.get("attuned_to_id") is not None:
-                        person["attuned_to_id"] = idm.resolve(person["attuned_to_id"])
+        write_id_summary(rows, idents, hands.events, fps, memory, id_summary_path, extra)
+        map_paths = write_trajectory_maps(rows, idents, calib, first, out_dir, video.stem) if rows else []
 
-        events = sorted(idm.events + hands.events + possible_swaps + vlm_events, key=lambda e: (e["frame"], e["type"]))
+        if roster_report is not None:
+            id_events = [dict(type="identity_join", frame=j["frame"], t=j["t"], stable_id=j["stable_id"],
+                              context=j["context"], similarity=j["similarity"], threshold=j["threshold"],
+                              tracklets=j["tracklets"]) for j in roster_report["joins"]]
+            joins_by = roster_report["joins_by_context"]
+            n_joins = len(roster_report["joins"])
+        else:
+            id_events = online["events"]
+            joins_by = {r: sum(e.get("rule") == r for e in online["remaps"]) for r in ("short", "long", "seat")}
+            n_joins = len(online["remaps"])
+        events = sorted(id_events + hands.events + possible_swaps + vlm_events, key=lambda e: (e["frame"], e["type"]))
+        n_final = len(idents)
         summary = dict(
-            frames_processed=frame_idx, seconds_processed=round(frame_idx / fps, 3),
-            raw_tracker_ids=len(idm.all_raw_ids), stable_ids=len(idm.ids),
-            stable_ids_visible_min=sum(d.frames_seen >= MIN_ID_SEC * fps for d in idm.ids.values()),
-            remaps=len(idm.remaps),
-            deferred_remaps=len(idm.merged),
-            remaps_by_rule={r: sum(e.get("rule") == r for e in idm.remaps) for r in ("short", "long", "seat")},
-            appearance_drift_events=sum(e["type"] == "appearance_drift" for e in idm.events),
+            identity_mode=mode_used, frames_processed=rendered, seconds_processed=round(rendered / fps, 3),
+            raw_tracker_ids=online["raw_ids"], stable_ids=n_final,
+            stable_ids_visible_min=sum(d.frames_seen >= MIN_ID_SEC * fps for d in idents.values()),
+            remaps=n_joins, remaps_by_rule=joins_by,
+            online_stable_ids=len(set(online_final.tolist())), online_remaps=len(online["remaps"]),
+            deferred_remaps=len(merged),
+            tracklets=roster_report["tracklets"] if roster_report else None,
+            swap_cuts=len(roster_report["swap_cuts"]) if roster_report else None,
+            appearance_drift_events=sum(e["type"] == "appearance_drift" for e in online["events"]),
             hand_raise_events=sum(e["type"] == "hand_raise_start" for e in hands.events),
             gemini_status=vlm_status,
             gemini_calls=labeler.calls if labeler else 0,
             gemini_failed=labeler.failed if labeler else 0,
             gemini_id_mismatch_flags=labeler.mismatch_flags if labeler else 0,
             gemini_ignored_ids=labeler.ignored_ids if labeler else 0,
-            siglip_forward_passes=embedder.n_forward, siglip_crops=embedder.n_crops,
+            siglip_forward_passes=online["siglip_forward_passes"], siglip_crops=online["siglip_crops"],
+            pass1_sec=round(p1["pass1_sec"], 1), reused_detections=bool(p1.get("reused")),
             wall_time_sec=round(time.time() - t0, 1),
         )
         doc = dict(
-            schema_version=2, video=str(video), fps=fps, frame_size=[W, H], max_seconds=args.max_seconds,
-            tracker=tracker_desc, config=config_snapshot(), calibration=calib,
-            keyframes=keyframes, events=events, remaps=idm.remaps, possible_swaps=possible_swaps,
+            schema_version=3, video=str(video), fps=fps, frame_size=[W, H], max_seconds=args.max_seconds,
+            tracker=tracker_desc, identity_mode=mode_used, config=config_snapshot(), calibration=calib,
+            keyframes=keyframes, events=events, possible_swaps=possible_swaps,
             identities={str(sid): dict(first_t=round(d.first_t, 3), last_t=round(d.last_t, 3),
                                        frames_seen=d.frames_seen, raw_ids=d.raw_ids,
                                        home_seat_xy=[round(float(v), 3) for v in d.home_seat]
                                        if d.home_seat is not None else None,
-                                       closest_seat_rule_candidate=d.best_seat_candidate,
+                                       **extra.get(sid, {}),
                                        appearance=labeler.memory.get(sid) if labeler else None)
-                        for sid, d in sorted(idm.ids.items())},
-            merged_ids={str(k): idm.resolve(k) for k in idm.merged},  # already applied to tracks CSV/keyframes
+                        for sid, d in sorted(idents.items())},
+            roster=roster_report,
+            online_identity=dict(  # frame-by-frame identity layer (pass 1); in roster mode only for comparison
+                events=online["events"], remaps=online["remaps"],
+                merged_ids={str(k): resolve_id(merged, k) for k in merged},
+                stable_ids=len(set(online_final.tolist())), closest_seat_rule_candidates=online["seat_candidates"]),
             summary=summary,
         )
         events_path = out_dir / f"{video.stem}_events.json"
@@ -1664,13 +2249,20 @@ def main() -> int:
 
         log("")
         log("=" * 64)
-        log(f"SUMMARY  ({summary['seconds_processed']:.1f}s, {frame_idx} frames, {tracker_desc})")
+        log(f"SUMMARY  ({summary['seconds_processed']:.1f}s, {rendered} frames, {tracker_desc})")
+        log(f"  identity mode              : {mode_used}"
+            + ("  (whole video: tracklets grouped into people)" if roster_report else ""))
         log(f"  total raw tracker IDs      : {summary['raw_tracker_ids']}")
+        if roster_report:
+            log(f"  tracklets                  : {roster_report['tracklets']}"
+                f"  ({len(roster_report['swap_cuts'])} cut at a likely ID swap)")
         log(f"  total stable IDs           : {summary['stable_ids']}"
-            f"  ({summary['stable_ids_visible_min']} visible >= {MIN_ID_SEC:g}s)")
-        by_rule = ", ".join(f"{k} {v}" for k, v in summary["remaps_by_rule"].items() if v)
-        log(f"  identity remaps            : {summary['remaps']}" + (f"  ({by_rule})" if by_rule else "")
-            + (f"; {summary['deferred_remaps']} temporary IDs merged" if idm.merged else ""))
+            f"  ({summary['stable_ids_visible_min']} visible >= {MIN_ID_SEC:g}s)"
+            + (f"  [online mode: {summary['online_stable_ids']}]" if roster_report else ""))
+        by_rule = ", ".join(f"{k} {v}" for k, v in joins_by.items() if v)
+        log(f"  identity {'joins ' if roster_report else 'remaps'}            : {n_joins}"
+            + (f"  ({by_rule})" if by_rule else "")
+            + (f"; {summary['deferred_remaps']} temporary IDs merged" if merged and not roster_report else ""))
         log(f"  Gemini id_mismatch flags   : {summary['gemini_id_mismatch_flags']}")
         log(f"  failed Gemini calls        : {summary['gemini_failed']} / {summary['gemini_calls']} attempted"
             f"  [{vlm_status}]")
