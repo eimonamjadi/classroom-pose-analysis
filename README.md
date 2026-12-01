@@ -2,21 +2,28 @@
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eimonamjadi/classroom-pose-analysis/blob/main/cloud/run_on_colab.ipynb)
 
+> **Branch `roster-mode`:** two-pass identities (people keep their number after leaving the frame and coming back
+> elsewhere). Try it on Colab with [this branch's notebook](https://colab.research.google.com/github/eimonamjadi/classroom-pose-analysis/blob/roster-mode/cloud/run_on_colab.ipynb)
+> (its `BRANCH` setting is `roster-mode`). The badge above opens the `main` version.
+
 Offline analysis of fixed-camera classroom video, in a single script (`run_classroom.py`).
 
 ```
-YOLO11 pose (conf=0.1)
-  -> tracker: ByteTrack (default) or Ultralytics BoT-SORT + ReID         -> raw tracker IDs
-  -> IdentityManager: raw IDs -> stable anonymous IDs
-       (SigLIP clothing embedding + floor-position gating)
-  -> homography floor projection + per-ID EMA smoothing                  -> 2D floor radar
-  -> raised-hand detection from pose (must hold HAND_UP_SEC)
-  -> every VLM_INTERVAL_SEC: Gemini keyframe labels
-       (role, behavior, attention target, appearance, id_mismatch)
-  -> annotated video (frame on top, radar underneath) + events JSON + per-frame tracks CSV
+pass 1  YOLO11 pose (conf=0.1)
+          -> tracker: ByteTrack (default) or Ultralytics BoT-SORT + ReID       -> raw tracker IDs
+          -> online IdentityManager (SigLIP clothing embedding + floor gating)  -> online stable IDs
+          -> appearance samples: SigLIP + clothing colours per tracker ID, every 0.5 s
+identity  roster (default): group the tracklets of the WHOLE video into people  -> final stable IDs
+          online (--identity online): the online IDs, late merges applied
+pass 2  homography floor projection + per-ID EMA smoothing                    -> 2D floor radar
+          -> raised-hand detection from pose (must hold HAND_UP_SEC)
+          -> every VLM_INTERVAL_SEC: Gemini keyframe labels
+               (role, behavior, attention target, appearance, id_mismatch)
+          -> annotated video (frame on top, radar underneath) + events JSON + CSVs + maps
 ```
 
-Everything downstream of the tracker (labels, radar, Gemini tags, state cache, JSON log) uses **stable IDs only**.
+Everything in pass 2 (labels, radar, Gemini tags, state cache, JSON log, CSVs) uses the **final stable IDs**, so a
+person's number in the video is the same from their first frame to their last, also across absences.
 
 **Privacy.** No face recognition, names or biometric identification. Stable IDs are anonymous numbers that
 exist only within one video. The appearance embedding uses a body crop that starts at the shoulder line (the head
@@ -49,14 +56,16 @@ python run_classroom.py --video input_videos/class.mp4 --max-seconds 30 --tracke
 |---|---|
 | `--max-seconds N` | process only the first N seconds |
 | `--tracker bytetrack\|botsort_reid` | override `TRACKER` |
+| `--identity roster\|online` | override `IDENTITY_MODE`: `roster` (default) learns the people from the whole video first; `online` decides frame by frame (the earlier behaviour) |
+| `--reuse-detections` | reuse `<out>/cache/<video>_identity_data.npz` from an earlier run with the same detection settings: skips detection and only redoes the identity step and pass 2 (e.g. after changing `ROSTER_*`, output or Gemini settings) |
 | `--calib FILE` | floor calibration JSON (default `<out>/floor_calib.json`) |
 | `--calibrate` | force interactive floor calibration |
 | `--no-vlm` | skip Gemini |
 | `--siglip ID_OR_DIR` | SigLIP model id or local directory |
 | `--set NAME=VALUE` | override any tunable constant for this run, e.g. `--set MIN_SIM=0.88 --set SKELETON_BG=faded` (repeatable; constants derived from others, like `STATE_TTL_SEC`, are not recomputed) |
 
-At the end the script prints: total raw tracker IDs, total stable IDs, identity remaps, Gemini `id_mismatch`
-flags, and failed Gemini calls.
+At the end the script prints: identity mode, total raw tracker IDs, tracklets (roster), total stable IDs (and
+what online mode would have given), identity joins/remaps, Gemini `id_mismatch` flags, and failed Gemini calls.
 
 ### Floor calibration
 
@@ -82,16 +91,22 @@ homography is written instead and a warning is printed. Edit it, because `MAX_DI
 - `<video>_events.json`:
   - `summary`
   - `keyframes`: per-keyframe Gemini labels with floor position and hand state.
-  - `events`: chronological `identity_new`, `identity_remap`, `appearance_drift`, `possible_swap`,
-    `hand_raise_start` / `hand_raise_end`, `vlm_error`.
-  - `remaps`, `possible_swaps`
-  - `identities`: per stable ID, which raw IDs it absorbed, time span, home seat and last appearance note.
+  - `events`: chronological identity events (roster: `identity_join`; online: `identity_new`, `identity_remap`,
+    `appearance_drift`), `possible_swap`, `hand_raise_start` / `hand_raise_end`, `vlm_error`.
+  - `possible_swaps`
+  - `identities`: per stable ID, which raw IDs it absorbed, time span, home seat, number of tracklets/joins,
+    online IDs (roster) and last appearance note.
+  - `roster`: the roster step's report: every join (time, similarity, threshold, context), swap cuts, the
+    similarity statistics of people seen together vs the same tracklet, and `near_misses` (pairs left apart that
+    came closest to their threshold) for tuning.
+  - `online_identity`: what the frame-by-frame layer decided in pass 1 (remaps, merges, seat-rule candidates).
   - `config`: every tunable, as used for the run.
-- `<video>_tracks.csv`: one row per person per frame (final stable IDs; late merges already applied):
+- `<video>_tracks.csv`: one row per person per frame, with the final stable IDs:
 
   | columns | meaning |
   |---|---|
   | `frame, t, stable_id, raw_id` | time and identity |
+  | `online_id, tracklet` | the frame-by-frame (online) ID for comparison; the roster tracklet index (-1 in online mode) |
   | `x1, y1, x2, y2, conf` | person box (pixels) and detector confidence |
   | `floor_x, floor_y` | smoothed floor position (m); `floor_x_raw, floor_y_raw` unsmoothed |
   | `anchor_x, anchor_y, anchor_mode` | image point used as the ground contact, and how it was estimated (`ankle` / `hip` / `box`) |
@@ -105,7 +120,7 @@ homography is written instead and a warning is printed. Edit it, because `MAX_DI
   Distances and speeds are in floor meters, so they are only as good as the floor calibration.
 - `<video>_id_summary.csv`: one row per stable ID:
   - time on screen: `first_t`, `last_t`, `visible_sec`, `frames`;
-  - identity: absorbed `raw_tracker_ids`, `remaps`;
+  - identity: absorbed `raw_tracker_ids`, `remaps` (joins that built this ID), `tracklets`, `online_ids`;
   - movement: `total_distance_m`, `mean_speed_mps`, `p95_speed_mps`, `moving_sec`, `still_sec`, mean position;
   - seat: home seat and `sec_at_home_seat`;
   - hands: `hand_raises`, `hand_raised_sec`;
@@ -116,6 +131,9 @@ homography is written instead and a warning is printed. Edit it, because `MAX_DI
 - `<video>_trajectories_camera.png`: the same paths drawn over the first frame, in camera view.
 - `<video>_heatmap_floor.png`: where people spent their time on the floor.
 - `vlm_keyframes/`: the exact tagged JPEGs sent to Gemini, for auditing `id_mismatch` flags.
+- `cache/<video>_identity_data.npz`: pass 1's detections, appearance samples and online decisions, for
+  `--reuse-detections` and `tools/roster_offline.py` (not needed to read the results; the web app leaves it out of
+  the zip).
 
 ## Web app: upload a video in the browser
 
@@ -125,7 +143,9 @@ homography is written instead and a warning is printed. Edit it, because `MAX_DI
    `floor_calib.json`.
 3. Press **Run analysis**.
 
-It shows live progress, then the annotated video, the skeleton video, the trajectory maps and the per-ID table, plus
+Under **Options** you can choose the identity numbering (`roster`, the default, or `online`), the tracker,
+Gemini on/off and tunable overrides. It shows live progress (step 1/2 detecting, step 2/2 drawing), then the
+annotated video, the skeleton video, the trajectory maps and the per-ID table, plus
 one zip with every output. Jobs run in the background, one at a time. You can close the tab after pressing Run, and
 the finished zip appears under **Results from earlier runs** when you come back.
 
@@ -188,7 +208,56 @@ than on CPU.
 
 The script uses CUDA automatically when available, for both YOLO and SigLIP.
 
-## How stable IDs work
+## How the roster mode works (default)
+
+The problem with deciding frame by frame: when someone comes back, the online layer only knows the people it saw
+*before*, and only compares them near where they vanished or near their seat. Roster mode first goes through the
+whole video, then decides who is who with everything known: every time each person was visible, who was visible at
+the same time, and where each track ended and the next began.
+
+1. **Tracklets.** Each tracker ID is cut where it disappears for more than `TRACKLET_GAP_SEC` (0.5 s). Each piece
+   is a *tracklet*: continuous and, as far as the tracker can tell, one person.
+2. **Swap cuts.** A tracklet is also cut where the tracker ID jumped from one person to another (a swap when two
+   people cross). The evidence needed: just after the cut, it looks like the person who was right next to it
+   (within `SPLIT_NEAR_BODY` body heights) looked just before. It must look more like that person than like itself
+   before, and more than it looked like that person before, by `SPLIT_MARGIN`. Turning around or being half hidden
+   is not enough. If the neighbour's own track continues, it is cut at the same moment when it now looks like the
+   first person. The cut is placed where the track jumps, or where the two were closest.
+3. **Appearance per tracklet.** The mean of its SigLIP clothing embeddings (crops from the shoulders down, taken
+   every `ROSTER_SAMPLE_SEC`; crops covered by another person or cut off by the frame edge are left out when there
+   are enough clean ones).
+4. **Grouping.** Tracklets are joined into people, most convincing first. Two groups can only be joined if:
+   - they were **never detected in the same frame** (two boxes at once are two people);
+   - the move between them is **walkable**: at most `ROSTER_WALK_MPS` plus `ROSTER_WALK_SLACK_M` of slack;
+   - their clothing **similarity** clears the threshold for the context:
+
+     | context | threshold |
+     |---|---|
+     | handoff: B starts <= `HANDOFF_SEC` after A ended, within `HANDOFF_BODY` body heights of where A ended (or the tracker resumed the same ID) | `ROSTER_SIM_HANDOFF` (0.85) |
+     | anywhere else, e.g. someone who left the frame and came back elsewhere | `ROSTER_SIM` (0.95) |
+     | same, when both were seen next to at least `ROSTER_MIN_CONTEMP` other people | `ROSTER_SIM_INFORMED` (0.92) |
+
+   - outside handoffs, the similarity must also beat by `ROSTER_MARGIN` how alike each of them looks to the most
+     similar person **known to be different** from them (seen together for at least `ROSTER_NEG_MIN_SEC`). In a
+     room of identical uniforms that raises the bar automatically; with distinct clothing it changes nothing;
+   - **no rival:** nobody known to be different from one of the two may match the other nearly as well (within
+     `ROSTER_MARGIN`). Ambiguous cases stay separate, which gives a new number rather than a wrong one.
+5. **Short pieces without a usable look** (a sliver at the frame edge, a fully hidden person) join the tracklet the
+   tracker itself continued, or an unambiguous handoff; otherwise they keep their own number.
+6. **Numbering.** Final IDs are 1, 2, 3, ... in order of first appearance.
+
+Pass 2 then draws the videos and writes the tables with these IDs. The online layer still runs in pass 1, so the
+tracks CSV has the `online_id` column, and the summary shows how many IDs online mode would have produced. If the
+roster step fails for any reason, the run falls back to the online IDs and says so in the log.
+
+What the roster step cannot do:
+- tell apart two people whose clothing looks the same to SigLIP and who were never on screen together (it keeps
+  them apart only when the margin, rival or never-together rules apply);
+- repair a swap between two people who stay half hidden the whole time (no clean crops give evidence; this
+  happened in a synthetic test on the aisle clip);
+- use faces, by design.
+
+## Online identity layer (pass 1, and `--identity online`)
 
 - **Gallery.** Each stable ID keeps one gallery embedding: SigLIP `last_hidden_state` mean, L2-normalized, as in
   roboflow/sports `TeamClassifier`.
@@ -222,9 +291,8 @@ The script uses CUDA automatically when available, for both YOLO and SigLIP.
   **provisional** for `PENDING_SEC`:
   - It is re-tested every `PENDING_RETEST_SEC` on clean crops, using the same `MIN_SIM` + `MAX_DIST` rule.
   - If it passes, it is merged into the lost ID. That counts as a remap with `deferred: true`.
-- **Late merges** (provisional or `seat` rule) are applied to the tracks CSV and keyframes at the end of the run,
-  and listed under `merged_ids` in the events JSON. The annotated video is written live, so it shows the temporary
-  number until the merge happens.
+- **Late merges** (provisional or `seat` rule) are applied before pass 2, so the videos, CSVs and keyframes show
+  the final number from the start. They are listed under `online_identity.merged_ids` in the events JSON.
 - **Gemini** keeps a short appearance note per stable ID and sees the stored notes in each prompt.
   - When it reports `id_mismatch`, the event is logged as a possible swap and the stored note is **not**
     overwritten.
@@ -234,13 +302,43 @@ The script uses CUDA automatically when available, for both YOLO and SigLIP.
 
 ## Tuning guide
 
-All tunables are constants at the top of `run_classroom.py`. Start from the events JSON:
+All tunables are constants at the top of `run_classroom.py`.
+
+### Roster mode
+
+Start from `roster` in the events JSON (also printed by `tools/roster_offline.py`):
+- `joins`: every join with its similarity, the threshold it had to clear and the context (`handoff`, `informed`,
+  `return`).
+- `near_misses`: pairs left apart that came closest, with the reason (`below threshold` or `rival matches nearly
+  as well`).
+- `different_people_similarity` (pairs seen together) vs `same_tracklet_halves_similarity`: how separable the
+  people in this video are.
+
+Re-tune without detecting again: either re-run with `--reuse-detections --set NAME=VALUE`, or, faster:
+
+```bash
+python tools/roster_offline.py roster --data output/class/cache/class_identity_data.npz --set ROSTER_SIM=0.93
+```
+
+| symptom | change |
+|---|---|
+| a person who came back still gets a new number; `near_misses` shows them `below threshold` | lower `ROSTER_SIM` (0.95 -> 0.93) or `ROSTER_SIM_INFORMED` (0.92 -> 0.90). Keep `ROSTER_SIM` above the highest `different_people_similarity` you see |
+| same, with reason `rival matches nearly as well` | two people look alike; lowering `ROSTER_MARGIN` (0.03 -> 0.02) accepts more ambiguity (risk: a wrong join) |
+| new numbers after short occlusions (handoffs) | lower `ROSTER_SIM_HANDOFF`, raise `HANDOFF_SEC` / `HANDOFF_BODY` |
+| two different people share a number | raise `ROSTER_SIM` / `ROSTER_SIM_INFORMED` / `ROSTER_MARGIN`; check `joins` for the join that did it |
+| a number jumps from one person to another during a crossing | lower `SPLIT_MARGIN` (0.05 -> 0.03) or raise `SPLIT_NEAR_BODY`; check `swap_cuts` |
+| a person's number changes right after someone passes in front of them | a false swap cut: raise `SPLIT_MARGIN` |
+| joins blocked because floor positions jump (bad calibration) | fix the calibration, or raise `ROSTER_WALK_SLACK_M` |
+
+### Online mode (and pass 1)
+
+Start from the events JSON (`online_identity` in roster mode):
 
 - `identity_new` events carry the **best rejected candidate** (`best_sim`, `best_dist_m`), so you can see
   near-misses.
 - `identity_remap`, `appearance_drift` and `possible_swap` events show merges and suspected swaps.
 
-### Too many new IDs (the same person comes back with a new number)
+#### Too many new IDs (the same person comes back with a new number)
 
 | symptom in `identity_new` events | change |
 |---|---|
@@ -256,7 +354,7 @@ Also worth trying:
 - A lower `TRACK_MIN_IOU` (0.2 -> 0.1) for fast movers.
 - `EMBED_CROP = "box"` if most students are hidden behind desks below the shoulders, so body crops get tiny.
 
-### Wrong merges or swaps (two people share one ID; labels land on the wrong person)
+#### Wrong merges or swaps (two people share one ID; labels land on the wrong person)
 
 Signs: Gemini `possible_swap` events, `appearance_drift` events, or a remap with low similarity or a large distance.
 
@@ -275,7 +373,7 @@ Signs: Gemini `possible_swap` events, `appearance_drift` events, or a remap with
   - shorten `LOST_TRACK_BUFFER_SEC`
   - try `botsort_reid`
 
-### Recalibrating `MIN_SIM` for your room
+#### Recalibrating `MIN_SIM` for your room
 
 Thresholds depend on the room, the clothing and the camera. To recalibrate:
 1. Run 30-60 s with `--no-vlm`.

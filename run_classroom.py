@@ -2,16 +2,21 @@
 """
 run_classroom.py - offline classroom video analysis (single script).
 
-Per frame:
+Pass 1 (per frame):
   YOLO11 pose (conf=DET_CONF)
     -> tracker: ByteTrack (default) or Ultralytics BoT-SORT + ReID           -> raw tracker IDs
-    -> IdentityManager: raw IDs -> stable anonymous IDs (SigLIP clothing embedding + floor position)
-    -> homography floor projection + per-stable-ID EMA smoothing              -> 2D radar
+    -> online IdentityManager: raw IDs -> stable IDs (SigLIP clothing embedding + floor position)
+    -> appearance samples (SigLIP + clothing colours) per tracker ID every ROSTER_SAMPLE_SEC
+Identity step:
+  IDENTITY_MODE "roster" (default): build_roster() groups the tracklets of the whole video into people
+  (never seen together, walkable, clothing similarity with context-dependent thresholds); "online": the online IDs.
+Pass 2 (per frame, final IDs):
+    -> homography floor projection + per-ID EMA smoothing                    -> 2D radar
     -> raised-hand detection from pose keypoints (must hold HAND_UP_SEC)
     -> every VLM_INTERVAL_SEC: Gemini keyframe labels (role, behavior, attention, appearance, id_mismatch)
-  -> annotated video (frame on top, floor radar panel underneath), events JSON, per-frame tracks CSV.
+  -> annotated video (frame on top, floor radar panel underneath), skeleton video, events JSON, CSVs, maps.
 
-All downstream code (labels, radar, VLM tags, state cache, JSON log) uses STABLE IDs only.
+All outputs (labels, radar, VLM tags, state cache, JSON log, CSVs) use the FINAL stable IDs.
 
 Privacy: no face recognition, names or biometric identification. Stable IDs are anonymous numbers that only
 exist within one video. The appearance embedding is computed on a body crop that excludes the head (clothing
@@ -19,7 +24,8 @@ is the identity cue), and the VLM is instructed not to identify anyone.
 
 Usage:
   python run_classroom.py --video input_videos/class.mp4 [--out output/class] [--max-seconds 30]
-                          [--calib floor_calib.json] [--calibrate] [--tracker bytetrack|botsort_reid] [--no-vlm]
+                          [--calib floor_calib.json] [--calibrate] [--tracker bytetrack|botsort_reid]
+                          [--identity roster|online] [--reuse-detections] [--no-vlm] [--set NAME=VALUE]
 Gemini needs GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment.
 """
 from __future__ import annotations
