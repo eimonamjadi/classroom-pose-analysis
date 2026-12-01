@@ -398,6 +398,52 @@ The test clips come from [intel-iot-devkit/sample-videos](https://github.com/int
 `tools/id_filmstrips.py` (one row of crops per stable ID) and `tools/identity_audit.py` (each remap and each new
 ID next to its best candidate).
 
+### Roster mode (default)
+
+Same clips, plus harder "come back somewhere else" tests. "Full run" = the whole pipeline on the video; the other
+rows re-ran the identity step (`tools/roster_offline.py`) on the detections and appearance samples of a full run.
+Every result was checked against the people's crops (filmstrips / audit sheets).
+
+| clip | what it tests | people | tracker IDs | online IDs | roster IDs | wrong merges |
+|---|---|---|---|---|---|---|
+| classroom, first 30 s | reference | 4 | 4 | 4 | 4 | 0 |
+| classroom, 3 people hidden 3.5 s (full run) | forced re-acquisition | 4 | 7 | 4 | 4 (3 joins) | 0 |
+| shop aisle 14-64 s | overlaps and crossings | 6 | 7 | 6 | 6 (1 handoff) | 0 |
+| worker zone (full run) | identical vests side by side | 4 appearances | 4 | 4 | 4 | 0 |
+| P1 classroom, student away 50 s (full run) | return to his seat | 4 | 5 | 4 | 4 (sim 0.958) | 0 |
+| P2 walk out, 60 s empty room, walk back (full run) | leaving the frame | 1 | 3 | 1 + 1-frame blip | 1 + same blip (sim 0.997) | 0 |
+| P3 seat return | stands up, hidden 43 s, sits back down | 4 | 5 | 4 | 4 (sim 0.975) | 0 |
+| N1 one-by-one (139 s) | 6 different people at the same table, two look-alike pairs (0.927) | 6 | 6 | 6 | 6 | 0 |
+| N2 people-detection (full run) | 7 different people, same doors; one 0.6 s sliver at the frame edge | 7 | 7 | 7 | 7 (sliver joined its track) | 0 |
+| P4 = N1 + mirrored N1 (full run) | all 6 come back later, mirrored left-right | 6 | 12 | 6 | 6 | 0 |
+| P5 = classroom + 10 s empty + mirrored classroom (full run) | everyone comes back on the other side of the room | 4 | 8 | 6 (two students got new numbers) | **4** | 0 |
+| P6 = aisle + 10 s empty + mirrored aisle | same, 6 shoppers who look alike (up to 0.92) | 6 | 14 | not run | 6 | 0 |
+| P7 = worker zone + 10 s empty + mirrored | same, identical-vest pair (0.94 to each other) | 4 | 8 | not run | 4 | 0 |
+| classroom / P3 with a simulated ID swap between neighbours | swap repair | 4 | 4 / 5 | - | 4 / 4 (both sides cut at the swap frame and rejoined) | 0 |
+| aisle with a simulated swap of two people who stay half hidden | swap repair, no clean crops | 6 | 7 | - | 7: not repaired (one ID holds both after the swap) | 1 |
+
+Notes:
+- P5 is the case online mode cannot handle: two of the four students return more than `MAX_DIST` from where
+  they vanished and nowhere near their home seat, so the online rules never compare them and they get new
+  numbers (see `demo/filmstrips_online_vs_roster_classroom_return_elsewhere.jpg`). Roster mode compares every
+  tracklet with every earlier one, wherever it appears.
+- The mirrored tests (P4-P7) are synthetic: the second half shows the same frames flipped, so the returning
+  person's crops are mirror images of the earlier ones. Real returns (new pose, lighting) score lower, around
+  0.95-0.97 in P1/P2/P3, which is still above the thresholds. In P4 one return scored 0.952, just above
+  `ROSTER_SIM` (0.95): a lower-quality return can stay a new number, which is the intended failure mode.
+- In the identical-vest test (P7) the two workers look 0.94 alike to each other, so their returns had to clear
+  0.97 instead of 0.95. Both did (mirror crops), and they were not confused.
+- Without the 10 s pause in P5/P6 (people "teleport" to the mirrored spot in one frame) the walking-speed rule
+  correctly refuses those joins and they keep new numbers.
+- The synthetic swap tests replace one tracker ID's detections with its neighbour's from a given frame on. The
+  review's adversarial tests (repeated swaps, swaps at the start/end of a track, sparse clean crops, 180
+  randomized cases) are all cut and rejoined correctly; a swap during which both people stay more than 30% covered
+  is not repaired (no clean crop shows the change).
+- The identity step itself is fast: well under a second for these clips, about 20 s for 600 tracklets and under 3
+  minutes for 1,800 (a long, very fragmented video) on CPU, compared with hours of detection for such videos.
+
+### Online mode (frame by frame)
+
 | clip | what it tests | people | raw tracker IDs | stable IDs | remaps | swaps | wrong merges |
 |---|---|---|---|---|---|---|---|
 | `classroom.mp4`, first 30 s (`--max-seconds 30`) | the reference run | 4 | 4 | 4 | 0 | 0 | 0 |

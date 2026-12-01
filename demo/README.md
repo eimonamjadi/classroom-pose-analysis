@@ -39,7 +39,14 @@ New output types, from the classroom (first 30 s) and the shop aisle (50 s):
 
 The floor calibrations for these clips were estimated by eye, so distances and speeds are approximate.
 
-All demos were produced with the current code (default ByteTrack + stable-ID layer).
+The demos above were made with the frame-by-frame (online) identity layer, before roster mode existed.
+
+**Roster mode** (branch `roster-mode`, the new default numbering):
+- `demo_roster_classroom_return_elsewhere.mp4`: the classroom clip, 10 s with nobody visible, then the same clip
+  mirrored, so all four students come back on the other side of the room. Roster mode gives them their original
+  numbers back.
+- `filmstrips_online_vs_roster_classroom_return_elsewhere.jpg`: one row of crops per ID, online mode (top) vs
+  roster mode (bottom), from the same detections.
 
 **Attribution:** source footage is `classroom.mp4`, `store-aisle-detection.mp4`, `worker-zone-detection.mp4`,
 `one-by-one-person-detection.mp4` and `people-detection.mp4` from
