@@ -8,6 +8,8 @@ calibrate, press Run, and get the annotated video, skeleton video, trajectory ma
   python app.py --share         # also prints a temporary public link (e.g. from Google Colab)
   python app.py --host 0.0.0.0  # on a cloud VM (a Hugging Face Space is detected automatically)
 
+Set CLASSROOM_VIDEO_DIR (e.g. a Google Drive folder) to also offer the videos in that folder: no upload, which
+avoids failed uploads of large files through a share link.
 Gemini labels need GEMINI_API_KEY in the environment (a Colab / Space secret). Jobs run one at a time (one GPU);
 each job's working folder is under jobs/ (CLASSROOM_JOBS_DIR; keep it on a fast local disk). Set
 CLASSROOM_RESULTS_DIR (e.g. a Google Drive folder) to also copy each finished results zip there.
@@ -34,6 +36,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 JOBS = Path(os.environ.get("CLASSROOM_JOBS_DIR", ROOT / "jobs"))       # working folders (keep on a fast local disk)
 RESULTS = Path(os.environ["CLASSROOM_RESULTS_DIR"]) if os.environ.get("CLASSROOM_RESULTS_DIR") else None  # zip copies
+# videos already on this machine (e.g. a mounted Google Drive folder) can be picked instead of uploaded: uploads
+# through a temporary share link (gradio.live) often fail for large files ("Connection errored out")
+VIDEO_DIR = Path(os.environ["CLASSROOM_VIDEO_DIR"]) if os.environ.get("CLASSROOM_VIDEO_DIR") else None
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 CORNERS = ["near-left", "near-right", "far-right", "far-left"]
 
 
@@ -70,6 +76,38 @@ def on_video(video):
     if frame is None:
         return None, None, [], "Upload a video first."
     return frame, frame, [], calib_status([])
+
+
+def list_videos() -> list[str]:
+    """Videos in VIDEO_DIR and its sub-folders (relative paths), newest first."""
+    if VIDEO_DIR is None or not VIDEO_DIR.is_dir():
+        return []
+    found = [p for p in VIDEO_DIR.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS]
+    return [str(p.relative_to(VIDEO_DIR)) for p in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)]
+
+
+def on_upload(file):
+    return (file, *on_video(file))
+
+
+def on_pick(name):
+    path = str(VIDEO_DIR / name) if name and VIDEO_DIR is not None else None
+    if path and not Path(path).is_file():
+        return None, None, None, [], f"Not found: {path}"
+    return (path, *on_video(path))
+
+
+def refresh_video_list():
+    names = list_videos()
+    return gr.Dropdown(choices=names, value=None), video_dir_note(len(names))
+
+
+def video_dir_note(n: int) -> str:
+    if VIDEO_DIR is None:
+        return ""
+    if not VIDEO_DIR.is_dir():
+        return f"Folder `{VIDEO_DIR}` not found (is Google Drive mounted?)."
+    return f"{n} video(s) in `{VIDEO_DIR}`. Copy a video there (e.g. with Google Drive on your computer), then press Refresh."
 
 
 def on_click(frame, pts, evt: gr.SelectData):
@@ -178,9 +216,12 @@ def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_
             identity="roster"):
     empty = (None, None, [], None, None)
     if not video:
-        yield ("Upload a video first.", *empty)
+        yield ("Upload a video (or pick one from the folder list) first.", *empty)
         return
-    yield ("Starting... preparing the job (a large video can take a moment).", *empty)
+    from_folder = VIDEO_DIR is not None and Path(video).resolve().is_relative_to(VIDEO_DIR.resolve())
+    yield ("Starting... " + ("copying the video from the folder to the local disk (a large video takes a minute or "
+                              "two)..." if from_folder else "preparing the job (a large video can take a moment)."),
+           *empty)
     stem = Path(video).stem
     job = JOBS / f"{time.strftime('%Y%m%d-%H%M%S')}_{re.sub(r'[^A-Za-z0-9_-]+', '_', stem)[:40]}"
     out = job / "outputs"
@@ -282,10 +323,19 @@ def build_ui() -> gr.Blocks:
                     "and run. Identities are anonymous numbers; no face recognition.")
         frame_state = gr.State(None)
         pts_state = gr.State([])
+        video_state = gr.State(None)   # path of the uploaded or picked video
         with gr.Row():
             with gr.Column(scale=1):
-                video = gr.File(label="1. Upload video", type="filepath",
+                video = gr.File(label="1. Upload video" + (" (large videos: use the folder list below instead)"
+                                                           if VIDEO_DIR is not None else ""), type="filepath",
                                 file_types=[".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm", ".MP4", ".MOV"])
+                with gr.Group(visible=VIDEO_DIR is not None):
+                    names = list_videos()
+                    picker = gr.Dropdown(choices=names, value=None, label="...or pick a video already in the folder "
+                                         "(no upload: best for large videos)", allow_custom_value=False)
+                    with gr.Row():
+                        picker_md = gr.Markdown(video_dir_note(len(names)))
+                        refresh_videos = gr.Button("Refresh", size="sm", scale=0)
                 with gr.Accordion("Options", open=False):
                     max_seconds = gr.Number(label="Process only the first N seconds (0 = whole video)", value=0)
                     identity = gr.Radio(
@@ -322,10 +372,12 @@ def build_ui() -> gr.Blocks:
             past = gr.File(label="Finished result zips", file_count="multiple")
             refresh = gr.Button("Refresh list")
 
-        video.change(on_video, video, [calib_img, frame_state, pts_state, calib_md])
+        video.change(on_upload, video, [video_state, calib_img, frame_state, pts_state, calib_md])
+        picker.change(on_pick, picker, [video_state, calib_img, frame_state, pts_state, calib_md])
+        refresh_videos.click(refresh_video_list, None, [picker, picker_md])
         calib_img.select(on_click, [frame_state, pts_state], [calib_img, pts_state, calib_md])
         reset.click(on_reset, frame_state, [calib_img, pts_state, calib_md])
-        run.click(run_job, [video, pts_state, width_m, depth_m, calib_file, max_seconds, tracker, use_gemini,
+        run.click(run_job, [video_state, pts_state, width_m, depth_m, calib_file, max_seconds, tracker, use_gemini,
                             overrides, identity], [log, annotated, skeleton, gallery, table, results])
         refresh.click(past_results, None, past).then(jobs_status, None, job_md)
         demo.load(past_results, None, past).then(jobs_status, None, job_md)
