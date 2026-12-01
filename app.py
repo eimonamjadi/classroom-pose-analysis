@@ -129,7 +129,7 @@ def _finish(job: Path) -> dict:
     zip_path = job / f"{job.name}_results.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted(out.rglob("*")):
-            if p.is_file():
+            if p.is_file() and "cache" not in p.relative_to(out).parts:   # cache/: intermediate data only
                 z.write(p, p.relative_to(out))
         z.write(job / "log.txt", "log.txt")
     result["zip"] = str(zip_path)
@@ -166,14 +166,16 @@ def _log_text(job: Path, n_frames: int, tail: int = 40) -> str:
             line = line.rstrip()
             if not line or any(k in line for k in NOISE):
                 continue
-            m = re.search(r"\[progress\] frame (\d+)", line)
+            m = re.search(r"\[(progress|render)\] frame (\d+)", line)
             if m and n_frames:
-                line += f"   ({100 * int(m.group(1)) / n_frames:.0f}%)"
+                step = "step 1/2 detecting" if m.group(1) == "progress" else "step 2/2 drawing"
+                line += f"   ({step}: {min(100, 100 * int(m.group(2)) / n_frames):.0f}%)"
             lines.append(line)
     return info + "\n".join(lines[-tail:])
 
 
-def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_gemini, overrides):
+def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_gemini, overrides,
+            identity="roster"):
     empty = (None, None, [], None, None)
     if not video:
         yield ("Upload a video first.", *empty)
@@ -217,7 +219,7 @@ def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_
         calib_note = "floor calibration: none (rough default; distances will be approximate)"
 
     cmd = [sys.executable, str(ROOT / "run_classroom.py"), "--video", str(src), "--out", str(out),
-           "--calib", str(calib), "--tracker", tracker] + parse_overrides(overrides)
+           "--calib", str(calib), "--tracker", tracker, "--identity", identity or "roster"] + parse_overrides(overrides)
     if max_seconds and max_seconds > 0:
         cmd += ["--max-seconds", str(max_seconds)]
     gemini_ready = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
@@ -231,7 +233,8 @@ def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_
         n_frames = min(n_frames, int(max_seconds * fps))
     gemini = ("on" if use_gemini and gemini_ready else "off" if not use_gemini
               else "requested but no GEMINI_API_KEY is set: skipped")
-    (job / "info.txt").write_text(f"job: {job.name}\n{calib_note}\nGemini: {gemini}\nframes to process: {n_frames}\n"
+    (job / "info.txt").write_text(f"job: {job.name}\n{calib_note}\nGemini: {gemini}\nidentity mode: {identity}\n"
+                                  f"frames to process: {n_frames}\n"
                                   "You can close this tab: the job keeps running, and its zip appears under "
                                   "'Results from earlier runs' when it is done.\n\n")
     (job / "status.txt").write_text("queued")
@@ -285,10 +288,15 @@ def build_ui() -> gr.Blocks:
                                 file_types=[".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm", ".MP4", ".MOV"])
                 with gr.Accordion("Options", open=False):
                     max_seconds = gr.Number(label="Process only the first N seconds (0 = whole video)", value=0)
+                    identity = gr.Radio(
+                        [("roster: learn everyone from the whole video first (recommended)", "roster"),
+                         ("online: decide frame by frame (faster, older behaviour)", "online")],
+                        value="roster", label="Identity numbering",
+                        info="roster keeps a person's number when they leave the frame and come back elsewhere")
                     tracker = gr.Radio(["bytetrack", "botsort_reid"], value="bytetrack", label="Tracker")
                     use_gemini = gr.Checkbox(label="Gemini behavior labels (needs GEMINI_API_KEY)", value=True)
                     overrides = gr.Textbox(label="Advanced overrides (NAME=VALUE, comma separated)",
-                                           placeholder="MIN_SIM=0.88, SEAT_MIN_SIM=0.95")
+                                           placeholder="ROSTER_SIM=0.94, MIN_SIM=0.88")
                 run = gr.Button("3. Run analysis", variant="primary")
                 log = gr.Textbox(label="Progress", lines=14, max_lines=14, autoscroll=True,
                                  placeholder="Progress appears here after you press Run.")
@@ -318,7 +326,7 @@ def build_ui() -> gr.Blocks:
         calib_img.select(on_click, [frame_state, pts_state], [calib_img, pts_state, calib_md])
         reset.click(on_reset, frame_state, [calib_img, pts_state, calib_md])
         run.click(run_job, [video, pts_state, width_m, depth_m, calib_file, max_seconds, tracker, use_gemini,
-                            overrides], [log, annotated, skeleton, gallery, table, results])
+                            overrides, identity], [log, annotated, skeleton, gallery, table, results])
         refresh.click(past_results, None, past).then(jobs_status, None, job_md)
         demo.load(past_results, None, past).then(jobs_status, None, job_md)
     return demo

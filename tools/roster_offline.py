@@ -133,8 +133,8 @@ def roster(a) -> dict:
     print(f"{Path(a.data).name}: {rep['tracker_ids']} tracker IDs -> {rep['tracklets']} tracklets "
           f"({len(rep['swap_cuts'])} swap cuts) -> {rep['people']} people ({len(long_ids)} visible >= {rc.MIN_ID_SEC:g}s)"
           f"; reference had {len(set(ref.tolist()))}")
-    print(f"  joins by context: {rep['joins_by_context']}; samples missing for {rep['tracklets_without_samples']} "
-          f"tracklets ({rep['attached_at_handoff']} attached at a handoff)")
+    print(f"  joins by context: {rep['joins_by_context']}; no usable look for {rep['tracklets_without_usable_look']} "
+          f"tracklets ({rep['attached_at_handoff']} attached to the track they continue)")
     print(f"  different people (seen together): {rep['different_people_similarity']}")
     print(f"  same tracklet halves            : {rep['same_tracklet_halves_similarity']}")
     for j in rep["joins"]:
@@ -145,7 +145,9 @@ def roster(a) -> dict:
         print(f"  near miss #{nm['a']} / #{nm['b']}: sim {nm['similarity']:.4f} thr {nm['threshold']:.4f} "
               f"{'handoff ' if nm['handoff'] else ''}({nm['reason']})")
     for c in rep["swap_cuts"]:
-        print(f"  swap cut: raw {c['raw_id']} at frame {c['frame']} (t={c['frame'] / fps:.2f}s), halves sim {c['similarity']}")
+        print(f"  swap cut: raw {c['raw_id']} at t={c['t']:.2f}s: later part vs earlier {c['self_similarity']}, "
+              f"vs the person next to it (raw {c['neighbour_raw_id']}) {c['similarity_to_neighbour']}"
+              + (" [partner cut]" if c["partner_cut"] else ""))
     print("  roster ID <- reference IDs (detections):")
     by_final = defaultdict(list)
     for (r, f), cnt in pairs.items():

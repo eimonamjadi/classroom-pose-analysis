@@ -95,8 +95,10 @@ MIN_ID_SEC = 1.0                   # summary also counts stable IDs visible at l
 IDENTITY_MODE = "roster"           # "roster" (two passes, uses the whole video) | "online" (decides frame by frame)
 ROSTER_SAMPLE_SEC = 0.5            # pass 1 keeps an appearance sample (SigLIP + clothing colours) per track this often
 TRACKLET_GAP_SEC = 0.5             # a tracker ID that disappears longer than this and comes back = a new tracklet
-SPLIT_SIM = 0.80                   # cut a tracklet whose earlier and later parts look this different (tracker swap) ...
-SPLIT_OVERLAP = 0.15               # ... but only where another person's box covered it (swaps happen at crossings)
+SPLIT_SIM = 0.90                   # tracker swap check: a tracklet whose earlier and later parts look less alike ...
+SPLIT_MARGIN = 0.05                # ... is cut if its later part looks this much more like a person who was right
+                                   #   there (within SPLIT_NEAR_BODY body heights) just before, than like itself
+SPLIT_NEAR_BODY = 1.5
 HANDOFF_SEC = 3.0                  # tracklet B starting <= this long after A ended ...
 HANDOFF_BODY = 1.0                 # ... within this many body heights (image) of where A ended = a "handoff"
 ROSTER_SIM_HANDOFF = 0.85          # clothing similarity needed to join tracklets at a handoff
@@ -986,49 +988,144 @@ def _make_tracklets(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray,
 
 
 def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarray, emb: np.ndarray,
-                 bad: np.ndarray) -> tuple[list[Tracklet], list[dict]]:
-    """Cut a tracklet where its appearance changes AND another person's box overlapped it (a tracker ID swap)."""
+                 bad: np.ndarray, fps: float) -> tuple[list[Tracklet], list[dict]]:
+    """Cut tracklets where the tracker ID jumped to another person. Evidence needed: just after the cut the
+    tracklet looks like someone who was right next to it (within SPLIT_NEAR_BODY body heights) looked just before,
+    by SPLIT_MARGIN more than it looks like itself just before AND more than it looked like that person before.
+    A mere change of look (turning around, being half hidden by the neighbour) is not enough. When the neighbour's
+    own tracklet continues, it is cut at the same moment if it looks more like the first person afterwards."""
     fr = rec[:, RC["frame"]].astype(np.int64)
-    occl = rec[:, RC["occluded_frac"]]
-    cuts: list[dict] = []
-    m = 3
+    ground = rec[:, [RC["anchor_x"], RC["anchor_y"]]].astype(np.float64)
+    height = (rec[:, RC["y2"]] - rec[:, RC["y1"]]).astype(np.float64)
+    E = emb.astype(np.float64)
+    m, look, near_win = 3, int(round(10 * fps)), int(round(0.5 * fps))
 
-    def split(tr: Tracklet, depth: int) -> list[Tracklet]:
+    def mean_unit(idx):
+        return _unit(E[idx].sum(axis=0))
+
+    def clean_of(tr: Tracklet, lo: int, hi: int) -> np.ndarray:
+        """Clean samples of tr with lo <= frame < hi."""
+        sm = tr.samples
+        return sm[(~bad[sm]) & (smp_frame[sm] >= lo) & (smp_frame[sm] < hi)]
+
+    def neighbours(tr: Tracklet, pool: list[Tracklet], span: np.ndarray, fa: int, fb: int):
+        """Tracklets that started by fa and came within SPLIT_NEAR_BODY body heights of tr in [fa, fb]."""
+        here = tr.rows[(fr[tr.rows] >= fa - near_win) & (fr[tr.rows] <= fb + near_win)]
+        if not len(here):
+            return
+        h = max(float(np.median(height[here])), 1.0)
+        for j in np.flatnonzero((span[:, 0] <= fa) & (span[:, 1] >= fa - near_win)):
+            o = pool[j]
+            if o is tr:
+                continue
+            o_here = o.rows[(fr[o.rows] >= fa - near_win) & (fr[o.rows] <= fb + near_win)]
+            if not len(o_here):
+                continue
+            _, ia, ib = np.intersect1d(fr[here], fr[o_here], assume_unique=True, return_indices=True)
+            if len(ia):
+                d = float(np.linalg.norm(ground[here[ia]] - ground[o_here[ib]], axis=1).min())
+            else:  # not detected in the same frames (one of them lost): nearest positions
+                d = float(np.linalg.norm(ground[o_here][:, None, :] - ground[here][None, :, :], axis=2).min())
+            if d <= SPLIT_NEAR_BODY * h:
+                yield o
+
+    def find_cut(tr: Tracklet, pool: list[Tracklet], span: np.ndarray):
         clean = tr.samples[~bad[tr.samples]]
-        if depth >= 4 or len(clean) < 2 * m:
-            return [tr]
-        cs = np.cumsum(emb[clean].astype(np.float64), axis=0)
-        best_k, best = None, 1.0
-        for k in range(m, len(clean) - m + 1):
-            a, b = cs[k - 1], cs[-1] - cs[k - 1]
-            sim = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
-            if sim < best:
-                best_k, best = k, sim
-        if best_k is None or best >= SPLIT_SIM:
-            return [tr]
-        fa, fb = int(smp_frame[clean[best_k - 1]]), int(smp_frame[clean[best_k]])
-        win = tr.rows[(fr[tr.rows] >= fa) & (fr[tr.rows] <= fb)]
-        if not len(win) or float(occl[win].max()) < SPLIT_OVERLAP:
-            return [tr]                       # appearance changed with nobody close: pose/light, not a swap
-        f_cut = int(fr[win[int(np.argmax(occl[win]))]]) + 1
+        nc = len(clean)
+        if nc < 2 * m:
+            return None
+        cs = np.vstack([np.zeros((1, E.shape[1])), np.cumsum(E[clean], axis=0)])
+        ks = np.arange(m, nc - m + 1)
+        early = _unit(cs[ks] - cs[np.maximum(0, ks - 4)])          # look just before / just after each cut
+        late = _unit(cs[np.minimum(nc, ks + 4)] - cs[ks])
+        s_self = np.einsum("ij,ij->i", early, late)
+        # candidate cuts: dips in self-similarity below SPLIT_SIM (a swap makes one), lowest first, a few only
+        dip = (s_self < SPLIT_SIM) & (s_self <= np.r_[np.inf, s_self[:-1]]) & (s_self <= np.r_[s_self[1:], np.inf])
+        best = None
+        for c in np.flatnonzero(dip)[np.argsort(s_self[dip])][:6]:
+            k = int(ks[c])
+            fa, fb = int(smp_frame[clean[k - 1]]), int(smp_frame[clean[k]])
+            for o in neighbours(tr, pool, span, fa, fb):
+                prior = clean_of(o, fa - look, fa + 1)[-4:]          # the neighbour's latest look before fa
+                if len(prior) < 2:
+                    continue
+                look_o = mean_unit(prior)
+                s_other = float(late[c] @ look_o)
+                # the later part looks like that person did, more than like itself before AND more than its
+                # earlier part looked like that person (a real swap; not a lookalike or a half-hidden crop)
+                gain = s_other - max(float(s_self[c]), float(early[c] @ look_o))
+                if gain >= SPLIT_MARGIN and (best is None or gain > best["gain"]):
+                    best = dict(gain=gain, f_cut=swap_frame(tr, o, fa, fb), fa=fa, fb=fb, s_self=float(s_self[c]),
+                                s_other=s_other, neighbour=o)
+        return best
+
+    def swap_frame(tr: Tracklet, o: Tracklet, fa: int, fb: int) -> int:
+        """Where in (fa, fb] the ID jumped: a sudden jump of tr's ground point, else where the two were closest."""
+        r = tr.rows[(fr[tr.rows] > fa) & (fr[tr.rows] <= fb)]
+        if len(r) >= 2:
+            step = np.linalg.norm(np.diff(ground[r], axis=0), axis=1)
+            j = int(np.argmax(step))
+            if step[j] > 0.5 * max(float(np.median(height[r])), 1.0):
+                return int(fr[r[j + 1]])
+        ro = o.rows[(fr[o.rows] > fa) & (fr[o.rows] <= fb)]
+        both, ia, ib = np.intersect1d(fr[r], fr[ro], return_indices=True) if len(r) and len(ro) else ([], [], [])
+        if len(both):
+            return int(both[int(np.argmin(np.linalg.norm(ground[r[ia]] - ground[ro[ib]], axis=1)))])
+        return (fa + fb + 1) // 2
+
+    def partner_cut(o: Tracklet, tr: Tracklet, c: dict) -> bool:
+        """After tr's ID jumped onto o's person, did o's ID jump onto tr's person at the same time?"""
+        if fr[o.rows[-1]] <= c["fb"]:
+            return False
+        o_before, o_after = clean_of(o, c["fa"] - look, c["fa"] + 1)[-4:], clean_of(o, c["fb"], c["fb"] + look)[:4]
+        tr_before = clean_of(tr, c["fa"] - look, c["fa"] + 1)[-4:]
+        if min(len(o_before), len(o_after), len(tr_before)) < 2:
+            return False
+        before, after = mean_unit(o_before), mean_unit(o_after)
+        s_self = float(before @ after)
+        return s_self < SPLIT_SIM and float(after @ mean_unit(tr_before)) > s_self
+
+    def cut_at(tr: Tracklet, f_cut: int) -> list[Tracklet]:
         left, right = tr.rows[fr[tr.rows] < f_cut], tr.rows[fr[tr.rows] >= f_cut]
         if not len(left) or not len(right):
             return [tr]
         sl, sr = tr.samples[smp_frame[tr.samples] < f_cut], tr.samples[smp_frame[tr.samples] >= f_cut]
-        cuts.append(dict(raw_id=tr.raw, frame=f_cut, similarity=round(best, 4)))
-        a = Tracklet(tid=-1, raw=tr.raw, rows=left, samples=sl, split_from=tr.split_from)
-        b = Tracklet(tid=-1, raw=tr.raw, rows=right, samples=sr, split_from=tr.split_from)
-        return split(a, depth + 1) + split(b, depth + 1)
+        origin = tr.split_from if tr.split_from is not None else tr.tid
+        return [Tracklet(tid=tr.tid, raw=tr.raw, rows=left, samples=sl, split_from=origin),
+                Tracklet(tid=tr.tid, raw=tr.raw, rows=right, samples=sr, split_from=origin)]
 
-    out: list[Tracklet] = []
-    for tr in tracklets:
-        parts = split(tr, 0)
-        for p in parts:
-            if len(parts) > 1 and p.split_from is None:
-                p.split_from = tr.tid
-            p.tid = len(out)
-            out.append(p)
-    return out, cuts
+    pool, cuts = list(tracklets), []
+    for _ in range(3):
+        found = {}
+        span = np.array([[fr[t.rows[0]], fr[t.rows[-1]]] for t in pool], np.int64).reshape(-1, 2)
+        for tr in pool:
+            c = find_cut(tr, pool, span)
+            if c is not None:
+                found[id(tr)] = (tr, c)
+        for tr, c in list(found.values()):
+            o = c["neighbour"]
+            if id(o) not in found and partner_cut(o, tr, c):
+                found[id(o)] = (o, dict(c, partner_of=tr.raw, gain=None, neighbour=tr))
+        if not found:
+            break
+        new_pool = []
+        for tr in pool:
+            if id(tr) not in found:
+                new_pool.append(tr)
+                continue
+            c = found[id(tr)][1]
+            parts = cut_at(tr, c["f_cut"])
+            new_pool.extend(parts)
+            if len(parts) == 2:
+                cuts.append(dict(raw_id=tr.raw, frame=c["f_cut"], t=round(c["f_cut"] / fps, 3),
+                                 self_similarity=round(c["s_self"], 4),
+                                 similarity_to_neighbour=round(c["s_other"], 4),
+                                 neighbour_raw_id=c["neighbour"].raw, partner_cut=c.get("partner_of") is not None))
+        pool = new_pool
+    pool.sort(key=lambda t: (t.raw, int(fr[t.rows[0]])))
+    for i, tr in enumerate(pool):
+        tr.tid = i
+    return pool, cuts
 
 
 def _tracklet_features(tr: Tracklet, rec: np.ndarray, emb: np.ndarray, col: np.ndarray, bad: np.ndarray) -> None:
@@ -1064,10 +1161,16 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
     Similarity = cosine between the mean SigLIP clothing embeddings of the two groups."""
     t_start = time.time()
     tr0 = _make_tracklets(rec, smp_frame, smp_raw, fps)
-    tracklets, cuts = _split_swaps(tr0, rec, smp_frame, emb, bad)
+    tracklets, cuts = _split_swaps(tr0, rec, smp_frame, emb, bad, fps)
     for tr in tracklets:
         _tracklet_features(tr, rec, emb, col, bad)
     n = len(tracklets)
+    if n == 0:  # nobody was detected
+        return (np.zeros(len(rec), np.int64), [], np.zeros(0, np.int64),
+                dict(people=0, tracklets=0, tracker_ids=0, swap_cuts=[], tracklets_without_usable_look=0,
+                     attached_at_handoff=0, joins=[], joins_by_context={"handoff": 0, "informed": 0, "return": 0},
+                     different_people_similarity={}, same_tracklet_halves_similarity={}, near_misses=[],
+                     thresholds={}, seconds=0.0))
     fr = rec[:, RC["frame"]].astype(np.int64)
     f0 = np.array([t.f0 for t in tracklets], np.int64)
     f1 = np.array([t.f1 for t in tracklets], np.int64)
@@ -1095,7 +1198,9 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
     known_diff = co >= max(1, int(round(ROSTER_NEG_MIN_SEC * fps)))   # long enough together = different people
 
     # ---- statistics for the report: different people vs the same person ----
-    has = np.array([t.n_emb > 0 for t in tracklets], bool)
+    n_clean = np.array([int((~bad[t.samples]).sum()) for t in tracklets])
+    # appearance is usable if there are >= 2 clean crops, or >= 4 crops at all (2 s of a person always half hidden)
+    has = np.array([t.n_emb > 0 and (n_clean[i] >= 2 or t.n_emb >= 4) for i, t in enumerate(tracklets)], bool)
     U = np.zeros((n, emb.shape[1] if emb.ndim == 2 else 1))
     for i, t in enumerate(tracklets):
         if t.n_emb:
@@ -1126,7 +1231,8 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         local = np.where(KD, S, -1.0).max(axis=1) if k else np.zeros(0)  # most similar known-different person
         informed = KD.sum(axis=1) >= ROSTER_MIN_CONTEMP
         base = np.where(informed[:, None] & informed[None, :], ROSTER_SIM_INFORMED, ROSTER_SIM)
-        thr = np.maximum(np.where(HO, ROSTER_SIM_HANDOFF, base), np.maximum(local[:, None], local[None, :]) + ROSTER_MARGIN)
+        thr = np.where(HO, ROSTER_SIM_HANDOFF,
+                       np.maximum(base, np.maximum(local[:, None], local[None, :]) + ROSTER_MARGIN))
         return local, base, thr
 
     def rivals(a: int, b: int) -> bool:
@@ -1138,6 +1244,11 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         return bool(ra.any() or rb.any())
 
     while k:
+        if alive.sum() < 0.6 * len(alive):  # drop merged-away groups from the matrices (keeps the loop fast)
+            keep = np.flatnonzero(alive)
+            S, C, sums = S[np.ix_(keep, keep)], C[keep], sums[keep]
+            CL, KD, HO = CL[np.ix_(keep, keep)], KD[np.ix_(keep, keep)], HO[np.ix_(keep, keep)]
+            members, alive = [members[i] for i in keep], np.ones(len(keep), bool)
         local, base, thr = thresholds()
         ok = np.triu(alive[:, None] & alive[None, :] & ~CL & (S >= thr), 1)
         cand = np.argwhere(ok)
@@ -1194,17 +1305,21 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
                         reason="rival matches nearly as well" if S[a, b] >= thr[a, b] else "below threshold"))
         near_misses.sort(key=lambda d: d["similarity"] - d["threshold"], reverse=True)
 
-    # ---- tracklets without any appearance sample (tiny boxes): join only at an unambiguous handoff ----
+    # ---- short tracklets without a usable look (tiny, cut off by the frame edge or hidden): join the tracklet the
+    #      tracker itself continued (same tracker ID), else an unambiguous handoff; otherwise their own ID ----
     group_of = {}
     for g, m in enumerate(groups):
         for i in m:
             group_of[i] = g
     attached = 0
-    for i in range(n):
-        if has[i]:
-            continue
-        opts = {group_of[j] for j in np.flatnonzero(handoff[i]) if j in group_of}
-        opts = {g for g in opts if not any(cannot[i, j] or walk_veto[i, j] for j in groups[g])}
+    resumed = handoff & (raw[:, None] == raw[None, :])
+    for i in sorted(np.flatnonzero(~has), key=lambda i: tracklets[i].f0):
+        allowed = lambda g: not any(cannot[i, j] or walk_veto[i, j] for j in groups[g])  # noqa: E731
+        opts = {group_of[j] for j in np.flatnonzero(resumed[i]) if j in group_of}
+        opts = {g for g in opts if allowed(g)}
+        if len(opts) != 1:
+            opts = {group_of[j] for j in np.flatnonzero(handoff[i]) if j in group_of}
+            opts = {g for g in opts if allowed(g)}
         if len(opts) == 1:
             g = opts.pop()
             groups[g].append(i)
@@ -1233,13 +1348,13 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         return round(float(np.percentile(v, p)), 4) if len(v) else None
     report = dict(
         people=len(groups), tracklets=n, tracker_ids=len({t.raw for t in tr0}),
-        swap_cuts=cuts, tracklets_without_samples=int((~has).sum()), attached_at_handoff=attached,
+        swap_cuts=cuts, tracklets_without_usable_look=int((~has).sum()), attached_at_handoff=attached,
         joins=joins, joins_by_context={c: sum(j["context"] == c for j in joins) for c in ("handoff", "informed", "return")},
         different_people_similarity=dict(pairs=len(neg), median=q(neg, 50), p99=q(neg, 99), max=q(neg, 100)),
         same_tracklet_halves_similarity=dict(tracklets=len(pos), p5=q(pos, 5), median=q(pos, 50)),
         near_misses=near_misses,
         thresholds=dict(handoff=ROSTER_SIM_HANDOFF, anywhere=ROSTER_SIM, informed=ROSTER_SIM_INFORMED,
-                        margin=ROSTER_MARGIN, split=SPLIT_SIM),
+                        margin=ROSTER_MARGIN, split=SPLIT_SIM, split_margin=SPLIT_MARGIN),
         seconds=round(time.time() - t_start, 2),
     )
     return final, tracklets, tr_final, report
