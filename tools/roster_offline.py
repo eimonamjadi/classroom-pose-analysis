@@ -55,6 +55,8 @@ def prepare(a) -> None:
     rec[:, rc.RC["floor_x_raw"]], rec[:, rc.RC["floor_y_raw"]] = fl[:, 0], fl[:, 1]
 
     cap = cv2.VideoCapture(a.video)
+    if not cap.isOpened():
+        sys.exit(f"cannot open {a.video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     embedder = rc.AppearanceEmbedder(rc.SIGLIP_MODEL)
@@ -103,7 +105,7 @@ def prepare(a) -> None:
             print(f"  frame {f_idx}/{n_frames}, samples {len(s_frame)}", flush=True)
     p1 = dict(rec=rec, n_frames=f_idx, pass1_sec=0.0, tracker_desc=f"from {Path(a.tracks).name}",
               s_frame=np.array(s_frame, np.int64), s_raw=np.array(s_raw, np.int64),
-              s_emb=np.array(s_emb, np.float16).reshape(len(s_frame), -1),
+              s_emb=np.array(s_emb, np.float16).reshape(len(s_frame), embedder.dim),
               s_col=np.array(s_col, np.float32).reshape(len(s_frame), 30), s_bad=np.array(s_bad, bool),
               online=dict(merged={}, events=[], remaps=[], raw_ids=len(np.unique(rec[:, rc.RC["raw_id"]])),
                           seat_candidates={}, siglip_forward_passes=embedder.n_forward, siglip_crops=embedder.n_crops))
@@ -138,6 +140,10 @@ def roster(a) -> dict:
     print(f"  different people (seen together): {rep['different_people_similarity']}")
     print(f"  same tracklet halves            : {rep['same_tracklet_halves_similarity']}")
     for j in rep["joins"]:
+        if j["similarity"] is None:
+            print(f"  join t={j['t']:7.2f}s -> #{j['stable_id']:<3} {j['context']:8s} (no usable look; continues that "
+                  f"track) tracklets {j['tracklets']}")
+            continue
         print(f"  join t={j['t']:7.2f}s -> #{j['stable_id']:<3} {j['context']:8s} sim {j['similarity']:.4f} "
               f">= thr {j['threshold']:.4f} (closest known-different {j['closest_known_different']:.4f}) "
               f"tracklets {j['tracklets']}")

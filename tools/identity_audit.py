@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Visual audit of the stable-ID layer.
 
-For every identity_remap event (short / long / seat rule): crop of the stable ID when it was last seen  |  crop of
+Roster mode (default): for every identity_join: crop of the ID just before the join  |  crop of the tracklet that
+joined it (context, similarity, threshold). Also the closest pairs that were left apart (roster near_misses): same
+person on both sides = a missed join (too many new IDs).
+
+Online mode (--identity online): for every identity_remap event (short / long / seat rule): crop of the stable ID when it was last seen  |  crop of
 the person who reclaimed it (similarity, floor distance, how long it was missing). Wrong merges are obvious at a glance.
 For every identity_new event that had a candidate: crop of the new person  |  crop of the best rejected candidate
 (best_sim, best_dist_m). Same person on both sides = a missed reclaim (too many new IDs).
@@ -21,7 +25,9 @@ import numpy as np
 video, out_dir = sys.argv[1], Path(sys.argv[2])
 stem = Path(video).stem
 events = json.loads((out_dir / f"{stem}_events.json").read_text())
-merged = events.get("merged_ids", events.get("merged_provisional_ids", {}))
+roster = events.get("roster")
+online = events.get("online_identity", {})
+merged = online.get("merged_ids", events.get("merged_ids", events.get("merged_provisional_ids", {})))
 rows = defaultdict(dict)  # stable_id -> frame -> bbox
 for r in csv.DictReader(open(out_dir / f"{stem}_tracks.csv")):
     rows[int(r["stable_id"])][int(r["frame"])] = [float(r[k]) for k in ("x1", "y1", "x2", "y2")]
@@ -56,8 +62,36 @@ def tile(left, right, title, color):
     return np.vstack([head, body])
 
 
+def first_of(sid):
+    fs = rows.get(sid, {})
+    return (min(fs), fs[min(fs)]) if fs else (None, None)
+
+
 tiles = []
-for e in events["events"]:
+if roster:
+    for e in events["events"]:
+        if e["type"] != "identity_join":
+            continue
+        sid, f = e["stable_id"], e["frame"]
+        lf, lbox = last_before(sid, f)
+        left = crop(lf, lbox) if lf is not None else np.zeros((H, H // 2, 3), np.uint8)
+        how = (f"sim {e['similarity']:.3f} >= {e['threshold']:.3f}" if e.get("similarity") is not None
+               else "no usable look: continues the track")
+        t = (f"JOIN ({e['context']}) -> #{sid}  t={e['t']:.1f}s\n"
+             + how + (f"  missing {(f - lf) / fps:.1f}s" if lf is not None else ""))
+        tiles.append(tile(left, crop(f, rows[sid].get(f)), t, (120, 255, 120)))
+    for nm in roster.get("near_misses", [])[:12]:
+        a, b = nm["a"], nm["b"]
+        if first_of(a)[0] is not None and first_of(b)[0] is not None and first_of(b)[0] < first_of(a)[0]:
+            a, b = b, a
+        fb, bbox = first_of(b)
+        la, abox = last_before(a, fb) if fb is not None else (None, None)
+        if la is None:
+            la, abox = first_of(a)
+        t = (f"KEPT APART #{a} / #{b}{' (handoff)' if nm.get('handoff') else ''}\n"
+             f"sim {nm['similarity']:.3f} vs thr {nm['threshold']:.3f}: {nm['reason']}")
+        tiles.append(tile(crop(la, abox), crop(fb, bbox), t, (120, 200, 255)))
+for e in ([] if roster else events["events"]):
     if e["type"] == "identity_remap":
         sid, f = e["stable_id"], e["frame"]
         # for a late merge the newcomer's earlier rows already carry the final ID: look before it appeared
@@ -80,7 +114,7 @@ for e in events["events"]:
         tiles.append(tile(left, right, t, (120, 200, 255)))
 
 if not tiles:
-    print("no remap / new-identity events with candidates")
+    print("no join / remap / new-identity events with candidates")
     sys.exit(0)
 w = max(t.shape[1] for t in tiles)
 tiles = [np.pad(t, ((0, 6), (0, w - t.shape[1]), (0, 0))) for t in tiles]

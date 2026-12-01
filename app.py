@@ -290,7 +290,7 @@ def build_ui() -> gr.Blocks:
                     max_seconds = gr.Number(label="Process only the first N seconds (0 = whole video)", value=0)
                     identity = gr.Radio(
                         [("roster: learn everyone from the whole video first (recommended)", "roster"),
-                         ("online: decide frame by frame (faster, older behaviour)", "online")],
+                         ("online: decide frame by frame (the earlier numbering)", "online")],
                         value="roster", label="Identity numbering",
                         info="roster keeps a person's number when they leave the frame and come back elsewhere")
                     tracker = gr.Radio(["bytetrack", "botsort_reid"], value="bytetrack", label="Tracker")

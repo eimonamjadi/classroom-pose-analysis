@@ -98,7 +98,8 @@ MIN_CROP_PX = 16                   # don't embed crops smaller than this (either
 MIN_ID_SEC = 1.0                   # summary also counts stable IDs visible at least this long (filters blips)
 
 # --- roster mode: learn the people in the whole video first, then number them (two passes) ---
-IDENTITY_MODE = "roster"           # "roster" (two passes, uses the whole video) | "online" (decides frame by frame)
+IDENTITY_MODE = "roster"           # "roster": learn the people from the whole video, then number them | "online":
+                                   #   the frame-by-frame IDs (both run the same two passes)
 ROSTER_SAMPLE_SEC = 0.5            # pass 1 keeps an appearance sample (SigLIP + clothing colours) per track this often
 TRACKLET_GAP_SEC = 0.5             # a tracker ID that disappears longer than this and comes back = a new tracklet
 SPLIT_SIM = 0.90                   # tracker swap check: a tracklet whose earlier and later parts look less alike ...
@@ -111,7 +112,8 @@ ROSTER_SIM_HANDOFF = 0.85          # clothing similarity needed to join tracklet
 ROSTER_SIM = 0.95                  # ... anywhere else (e.g. someone who left the frame and came back elsewhere)
 ROSTER_SIM_INFORMED = 0.92         # ... lowered to this when both people were seen next to >= ROSTER_MIN_CONTEMP others
 ROSTER_MIN_CONTEMP = 3             #   and all of those look clearly different from them (local check, see README)
-ROSTER_MARGIN = 0.03               # a join must beat the closest known-different person / rival candidate by this much
+ROSTER_MARGIN = 0.03               # a join (outside handoffs) must beat the closest known-different person by this
+                                   #   much, and no rival candidate may come within this much of it
 ROSTER_WALK_MPS = 2.5              # never join tracklets that would need walking faster than this ...
 ROSTER_WALK_SLACK_M = 1.5          # ... plus this slack (floor positions are approximate)
 ROSTER_NEG_MIN_SEC = 0.5           # two tracks seen together this long = known-different people (for the local check)
@@ -926,7 +928,8 @@ def save_identity_data(path: Path, p1: dict, signature: str, fps: float, W: int,
              sample_color=p1["s_col"].astype(np.float32), sample_bad=p1["s_bad"].astype(bool), fps=fps,
              size=np.array([W, H]), n_frames=p1["n_frames"], signature=signature,
              online=json.dumps(p1["online"], default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)),
-             tracker_desc=p1["tracker_desc"], pass1_sec=p1["pass1_sec"])
+             tracker_desc=p1["tracker_desc"], pass1_sec=p1["pass1_sec"],
+             calibration=p1.get("calibration") or "", interrupted=bool(p1.get("interrupted")))
 
 
 def load_identity_data(path: Path, signature: Optional[str] = None) -> Optional[dict]:
@@ -946,7 +949,7 @@ def load_identity_data(path: Path, signature: Optional[str] = None) -> Optional[
     return dict(rec=d["rec"].copy(), n_frames=n_frames, pass1_sec=float(get("pass1_sec", 0.0)),
                 tracker_desc=str(get("tracker_desc", "?")), s_frame=d["sample_frame"], s_raw=d["sample_raw"],
                 s_emb=d["sample_emb"], s_col=d["sample_color"], s_bad=d["sample_bad"], online=online,
-                fps=float(d["fps"]), reused=True)
+                fps=float(d["fps"]), reused=True, calibration=str(get("calibration", "")) or None)
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -1045,13 +1048,18 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
         early = _unit(cs[ks] - cs[np.maximum(0, ks - 4)])          # look just before / just after each cut
         late = _unit(cs[np.minimum(nc, ks + 4)] - cs[ks])
         s_self = np.einsum("ij,ij->i", early, late)
-        # candidate cuts: dips in self-similarity below SPLIT_SIM (a swap makes one), lowest first, a few only
+        # candidate cuts: dips in self-similarity below SPLIT_SIM (a swap makes one), lowest first; the first 6
+        # that have someone close enough to be swapped with are tested
         dip = (s_self < SPLIT_SIM) & (s_self <= np.r_[np.inf, s_self[:-1]]) & (s_self <= np.r_[s_self[1:], np.inf])
-        best = None
-        for c in np.flatnonzero(dip)[np.argsort(s_self[dip])][:6]:
+        best, tested = None, 0
+        for c in np.flatnonzero(dip)[np.argsort(s_self[dip])]:
+            if tested >= 6:
+                break
             k = int(ks[c])
             fa, fb = int(smp_frame[clean[k - 1]]), int(smp_frame[clean[k]])
-            for o in neighbours(tr, pool, span, fa, fb):
+            near = list(neighbours(tr, pool, span, fa, fb))
+            tested += bool(near)
+            for o in near:
                 prior = clean_of(o, fa - look, fa + 1)[-4:]          # the neighbour's latest look before fa
                 if len(prior) < 2:
                     continue
@@ -1061,35 +1069,44 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
                 # earlier part looked like that person (a real swap; not a lookalike or a half-hidden crop)
                 gain = s_other - max(float(s_self[c]), float(early[c] @ look_o))
                 if gain >= SPLIT_MARGIN and (best is None or gain > best["gain"]):
-                    best = dict(gain=gain, f_cut=swap_frame(tr, o, fa, fb), fa=fa, fb=fb, s_self=float(s_self[c]),
+                    # a swap within the last / first m clean samples can lie beyond (fa, fb]: search to the end
+                    lo = int(fr[tr.rows[0]]) if c == 0 else fa
+                    hi = int(fr[tr.rows[-1]]) if c == len(ks) - 1 else fb
+                    best = dict(gain=gain, f_cut=swap_frame(tr, o, lo, hi), fa=fa, fb=fb, s_self=float(s_self[c]),
                                 s_other=s_other, neighbour=o)
         return best
 
     def swap_frame(tr: Tracklet, o: Tracklet, fa: int, fb: int) -> int:
         """Where in (fa, fb] the ID jumped: a sudden jump of tr's ground point, else where the two were closest."""
-        r = tr.rows[(fr[tr.rows] > fa) & (fr[tr.rows] <= fb)]
+        r = tr.rows[(fr[tr.rows] >= fa) & (fr[tr.rows] <= fb)]
+        before = tr.rows[fr[tr.rows] < fa]
+        if len(before):
+            r = np.r_[before[-1:], r]
         if len(r) >= 2:
             step = np.linalg.norm(np.diff(ground[r], axis=0), axis=1)
             j = int(np.argmax(step))
             if step[j] > 0.5 * max(float(np.median(height[r])), 1.0):
                 return int(fr[r[j + 1]])
+        r = r[fr[r] > fa] if (fr[r] > fa).any() else r
         ro = o.rows[(fr[o.rows] > fa) & (fr[o.rows] <= fb)]
         both, ia, ib = np.intersect1d(fr[r], fr[ro], return_indices=True) if len(r) and len(ro) else ([], [], [])
         if len(both):
             return int(both[int(np.argmin(np.linalg.norm(ground[r[ia]] - ground[ro[ib]], axis=1)))])
         return (fa + fb + 1) // 2
 
-    def partner_cut(o: Tracklet, tr: Tracklet, c: dict) -> bool:
-        """After tr's ID jumped onto o's person, did o's ID jump onto tr's person at the same time?"""
-        if fr[o.rows[-1]] <= c["fb"]:
-            return False
+    def partner_cut(o: Tracklet, tr: Tracklet, c: dict) -> Optional[dict]:
+        """After tr's ID jumped onto o's person, did o's ID jump onto tr's person at the same time? Returns o's cut."""
+        if fr[o.rows[-1]] <= c["fb"] or fr[o.rows[0]] >= c["f_cut"]:
+            return None
         o_before, o_after = clean_of(o, c["fa"] - look, c["fa"] + 1)[-4:], clean_of(o, c["fb"], c["fb"] + look)[:4]
         tr_before = clean_of(tr, c["fa"] - look, c["fa"] + 1)[-4:]
         if min(len(o_before), len(o_after), len(tr_before)) < 2:
-            return False
+            return None
         before, after = mean_unit(o_before), mean_unit(o_after)
-        s_self = float(before @ after)
-        return s_self < SPLIT_SIM and float(after @ mean_unit(tr_before)) > s_self
+        s_self, s_other = float(before @ after), float(after @ mean_unit(tr_before))
+        if s_self < SPLIT_SIM and s_other > s_self:
+            return dict(c, gain=None, partner_of=tr.raw, neighbour=tr, s_self=s_self, s_other=s_other)
+        return None
 
     def cut_at(tr: Tracklet, f_cut: int) -> list[Tracklet]:
         left, right = tr.rows[fr[tr.rows] < f_cut], tr.rows[fr[tr.rows] >= f_cut]
@@ -1101,33 +1118,48 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
                 Tracklet(tid=tr.tid, raw=tr.raw, rows=right, samples=sr, split_from=origin)]
 
     pool, cuts = list(tracklets), []
-    for _ in range(3):
-        found = {}
+    sample_gap = max(1, int(round(ROSTER_SAMPLE_SEC * fps)))
+    max_rounds = max(3, int((~bad).sum()) // (2 * m) + 1)   # every cut needs >= m clean samples on each side
+    for _ in range(max_rounds):
+        found: dict[int, tuple[Tracklet, list[dict]]] = {}
         span = np.array([[fr[t.rows[0]], fr[t.rows[-1]]] for t in pool], np.int64).reshape(-1, 2)
         for tr in pool:
             c = find_cut(tr, pool, span)
             if c is not None:
-                found[id(tr)] = (tr, c)
-        for tr, c in list(found.values()):
-            o = c["neighbour"]
-            if id(o) not in found and partner_cut(o, tr, c):
-                found[id(o)] = (o, dict(c, partner_of=tr.raw, gain=None, neighbour=tr))
-        if not found:
-            break
-        new_pool = []
+                found[id(tr)] = (tr, [c])
+        for tr, cs in list(found.values()):
+            o = cs[0]["neighbour"]
+            pc = partner_cut(o, tr, cs[0])
+            if pc is not None:
+                found.setdefault(id(o), (o, []))[1].append(pc)
+        new_pool, n_split = [], 0
         for tr in pool:
             if id(tr) not in found:
                 new_pool.append(tr)
                 continue
-            c = found[id(tr)][1]
-            parts = cut_at(tr, c["f_cut"])
-            new_pool.extend(parts)
-            if len(parts) == 2:
-                cuts.append(dict(raw_id=tr.raw, frame=c["f_cut"], t=round(c["f_cut"] / fps, 3),
-                                 self_similarity=round(c["s_self"], 4),
-                                 similarity_to_neighbour=round(c["s_other"], 4),
-                                 neighbour_raw_id=c["neighbour"].raw, partner_cut=c.get("partner_of") is not None))
+            todo = []
+            for c in sorted(found[id(tr)][1], key=lambda c: c["f_cut"]):
+                if todo and c["f_cut"] - todo[-1]["f_cut"] <= sample_gap:  # the same swap, seen twice
+                    if todo[-1].get("partner_of") is not None and c.get("partner_of") is None:
+                        todo[-1] = c                                       # prefer its own evidence
+                    continue
+                todo.append(c)
+            pieces = [tr]
+            for c in todo:                                                 # ascending: always cut the last piece
+                parts = cut_at(pieces.pop(), c["f_cut"])
+                pieces.extend(parts)
+                if len(parts) == 2:
+                    n_split += 1
+                    cuts.append(dict(raw_id=tr.raw, frame=c["f_cut"], t=round(c["f_cut"] / fps, 3),
+                                     self_similarity=round(c["s_self"], 4),
+                                     similarity_to_neighbour=round(c["s_other"], 4),
+                                     neighbour_raw_id=c["neighbour"].raw, partner_cut=c.get("partner_of") is not None))
+            new_pool.extend(pieces)
         pool = new_pool
+        if not n_split:
+            break
+    else:
+        log(f"[roster] swap search stopped after {max_rounds} rounds; some swaps may be left uncut")
     pool.sort(key=lambda t: (t.raw, int(fr[t.rows[0]])))
     for i, tr in enumerate(pool):
         tr.tid = i
@@ -1159,11 +1191,13 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
 
     Two tracklets can be the same person only if they were never seen in the same frame and the move between them
     is walkable. Joins are made most-convincing-first:
-      - handoff (B starts <= HANDOFF_SEC after A ended, about where A ended): similarity >= ROSTER_SIM_HANDOFF;
+      - handoff (B starts <= HANDOFF_SEC after A ended, about where A ended, and those two tracklets look alike by
+        >= ROSTER_SIM_HANDOFF): group similarity >= ROSTER_SIM_HANDOFF;
       - anywhere else: similarity >= ROSTER_SIM, or >= ROSTER_SIM_INFORMED when both were seen together with
-        >= ROSTER_MIN_CONTEMP other people (known to be different from them);
-      - always: similarity must beat, by ROSTER_MARGIN, how alike they look to people known to be different from
-        them, and no rival (someone known to be different from one of the two) may match nearly as well.
+        >= ROSTER_MIN_CONTEMP other people (known to be different from them), and ROSTER_MARGIN more alike than they
+        look to the most similar known-different person;
+      - always: no rival (someone known to be different from one of the two who matches the other within
+        ROSTER_MARGIN of how well they match each other).
     Similarity = cosine between the mean SigLIP clothing embeddings of the two groups."""
     t_start = time.time()
     tr0 = _make_tracklets(rec, smp_frame, smp_raw, fps)
@@ -1174,7 +1208,7 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
     if n == 0:  # nobody was detected
         return (np.zeros(len(rec), np.int64), [], np.zeros(0, np.int64),
                 dict(people=0, tracklets=0, tracker_ids=0, swap_cuts=[], tracklets_without_usable_look=0,
-                     attached_at_handoff=0, joins=[], joins_by_context={"handoff": 0, "informed": 0, "return": 0},
+                     attached_at_handoff=0, joins=[], joins_by_context={"handoff": 0, "informed": 0, "return": 0, "no-look": 0},
                      different_people_similarity={}, same_tracklet_halves_similarity={}, near_misses=[],
                      thresholds={}, seconds=0.0))
     fr = rec[:, RC["frame"]].astype(np.int64)
@@ -1227,7 +1261,13 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
     sums = np.array([tracklets[i].emb_sum for i in idx]) if k else np.zeros((0, U.shape[1]))
     CL = (cannot | walk_veto)[np.ix_(idx, idx)]
     KD = known_diff[np.ix_(idx, idx)]
-    HO = handoff[np.ix_(idx, idx)]
+    # handoffs are judged on the two tracklets that meet there, not on whole groups: HS = similarity of the best
+    # handoff pair between two groups (-1 = none), HF = the frame where that handoff happened
+    Ut = U[idx]
+    HS = np.where(handoff[np.ix_(idx, idx)], Ut @ Ut.T, -1.0)
+    f0_idx = np.array([tracklets[i].f0 for i in idx], np.int64)
+    f1_idx = np.array([tracklets[i].f1 for i in idx], np.int64)
+    HF = np.maximum(f0_idx[:, None], f0_idx[None, :])
     alive = np.ones(k, bool)
     joins: list[dict] = []
     C = _unit(sums) if k else sums
@@ -1237,9 +1277,12 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         local = np.where(KD, S, -1.0).max(axis=1) if k else np.zeros(0)  # most similar known-different person
         informed = KD.sum(axis=1) >= ROSTER_MIN_CONTEMP
         base = np.where(informed[:, None] & informed[None, :], ROSTER_SIM_INFORMED, ROSTER_SIM)
-        thr = np.where(HO, ROSTER_SIM_HANDOFF,
-                       np.maximum(base, np.maximum(local[:, None], local[None, :]) + ROSTER_MARGIN))
-        return local, base, thr
+        near_diff = np.maximum(local[:, None], local[None, :])
+        HO = HS >= ROSTER_SIM_HANDOFF  # a handoff whose own two tracklets look alike enough
+        # handoff: >= ROSTER_SIM_HANDOFF (groups and the two tracklets that meet there); elsewhere: >= the base
+        # threshold and ROSTER_MARGIN more alike than the closest known-different person
+        thr = np.where(HO, ROSTER_SIM_HANDOFF, np.maximum(base, near_diff + ROSTER_MARGIN))
+        return local, base, thr, HO
 
     def rivals(a: int, b: int) -> bool:
         """Someone known to be different from a (or b) who matches b (or a) nearly as well as they match each other."""
@@ -1253,9 +1296,10 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         if alive.sum() < 0.6 * len(alive):  # drop merged-away groups from the matrices (keeps the loop fast)
             keep = np.flatnonzero(alive)
             S, C, sums = S[np.ix_(keep, keep)], C[keep], sums[keep]
-            CL, KD, HO = CL[np.ix_(keep, keep)], KD[np.ix_(keep, keep)], HO[np.ix_(keep, keep)]
+            CL, KD = CL[np.ix_(keep, keep)], KD[np.ix_(keep, keep)]
+            HS, HF = HS[np.ix_(keep, keep)], HF[np.ix_(keep, keep)]
             members, alive = [members[i] for i in keep], np.ones(len(keep), bool)
-        local, base, thr = thresholds()
+        local, base, thr, HO = thresholds()
         ok = np.triu(alive[:, None] & alive[None, :] & ~CL & (S >= thr), 1)
         cand = np.argwhere(ok)
         if not len(cand):
@@ -1270,7 +1314,17 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
             first_a = min(tracklets[idx[i]].f0 for i in members[a])
             first_b = min(tracklets[idx[i]].f0 for i in members[b])
             later_g = b if first_b > first_a else a
-            joins.append(dict(frame=int(max(first_a, first_b)),
+            if HO[a, b]:
+                when = int(HF[a, b])
+            else:  # where one group comes back after the other: the start after the shortest gap between them
+                when, best_gap = int(max(first_a, first_b)), None
+                for x, y in ((members[a], members[b]), (members[b], members[a])):
+                    g = f0_idx[y][None, :] - f1_idx[x][:, None]       # y starts after x ended
+                    g = np.where(g > 0, g, np.iinfo(np.int64).max)
+                    j = np.unravel_index(int(np.argmin(g)), g.shape)
+                    if g[j] < np.iinfo(np.int64).max and (best_gap is None or g[j] < best_gap):
+                        best_gap, when = int(g[j]), int(f0_idx[y][j[1]])
+            joins.append(dict(frame=when,
                               tracklets=sorted(int(idx[i]) for i in members[later_g]),
                               into=int(idx[min(members[a] + members[b])]),
                               similarity=round(float(s_ab), 4), threshold=round(float(thr[a, b]), 4),
@@ -1280,12 +1334,17 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
             members[b] = []
             sums[a] += sums[b]
             alive[b] = False
-            for M in (CL, KD, HO):
+            for M in (CL, KD):
                 M[a] |= M[b]
                 M[:, a] = M[a]
                 M[a, a] = False
                 M[b] = False
                 M[:, b] = False
+            better = HS[b] > HS[a]
+            HF[a] = np.where(better, HF[b], HF[a])
+            HS[a] = np.maximum(HS[a], HS[b])
+            HS[:, a], HF[:, a] = HS[a], HF[a]
+            HS[a, a] = HS[b] = HS[:, b] = -1.0
             C[a] = _unit(sums[a])
             S[a] = C @ C[a]
             S[:, a] = S[a]
@@ -1299,7 +1358,7 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
     # near misses (pairs left apart that came closest to their threshold) for tuning
     near_misses = []
     if k:
-        local, base, thr = thresholds()
+        local, base, thr, HO = thresholds()
         al = np.flatnonzero(alive)
         for x in range(len(al)):
             for y in range(x + 1, len(al)):
@@ -1328,6 +1387,8 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
             opts = {g for g in opts if allowed(g)}
         if len(opts) == 1:
             g = opts.pop()
+            joins.append(dict(frame=int(tracklets[i].f0), tracklets=[int(i)], into=int(groups[g][0]), similarity=None,
+                              threshold=None, context="no-look", closest_known_different=None))
             groups[g].append(i)
             group_of[i] = g
             attached += 1
@@ -1355,7 +1416,7 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
     report = dict(
         people=len(groups), tracklets=n, tracker_ids=len({t.raw for t in tr0}),
         swap_cuts=cuts, tracklets_without_usable_look=int((~has).sum()), attached_at_handoff=attached,
-        joins=joins, joins_by_context={c: sum(j["context"] == c for j in joins) for c in ("handoff", "informed", "return")},
+        joins=joins, joins_by_context={c: sum(j["context"] == c for j in joins) for c in ("handoff", "informed", "return", "no-look")},
         different_people_similarity=dict(pairs=len(neg), median=q(neg, 50), p99=q(neg, 99), max=q(neg, 100)),
         same_tracklet_halves_similarity=dict(tracklets=len(pos), p5=q(pos, 5), median=q(pos, 50)),
         near_misses=near_misses,
@@ -1886,7 +1947,7 @@ def write_trajectory_maps(rows: list[dict], idents: dict[int, Identity], calib: 
     return paths
 
 
-def detection_signature(video: Path, W: int, H: int, fps: float, max_frames: Optional[int]) -> str:
+def detection_signature(video: Path, W: int, H: int, fps: float, max_frames: Optional[int], total: int) -> str:
     """Settings that change pass 1 (detection, tracking, online identities, appearance samples). Identity data saved
     with the same signature can be reused (--reuse-detections); roster, radar, hands, VLM and output settings can
     change freely."""
@@ -1897,8 +1958,8 @@ def detection_signature(video: Path, W: int, H: int, fps: float, max_frames: Opt
             "SEAT_DWELL_SEC", "SEAT_RADIUS", "SEAT_MATCH_DIST", "SEAT_MIN_SIM", "SEAT_CLAIM_WINDOW_SEC", "DRIFT_SIM",
             "MIN_CROP_PX", "ROSTER_SAMPLE_SEC", "TRACKLET_GAP_SEC", "HIP_TO_FLOOR", "RADAR_EMA_ALPHA")
     sig = {k: globals()[k] for k in keys}
-    sig.update(video=video.name, size=[W, H], fps=round(fps, 3), max_frames=max_frames,
-               siglip=Path(SIGLIP_MODEL).name, rec_cols=len(REC_COLS))
+    sig.update(video=video.name, video_bytes=video.stat().st_size, frames=total, size=[W, H], fps=round(fps, 3),
+               max_frames=max_frames, siglip=Path(SIGLIP_MODEL).name, rec_cols=len(REC_COLS))
     return json.dumps(sig, sort_keys=True)
 
 
@@ -1926,6 +1987,7 @@ def run_pass1(video: Path, cap, fps: float, W: int, H: int, max_frames: Optional
     rec_path = cache_dir / f"{video.stem}_detections.f32"
     n_cols = len(REC_COLS)
     log("[pass 1/2] detecting and tracking people")
+    interrupted = False
     frame_idx, t, t0 = 0, 0.0, time.time()
     try:
         with open(rec_path, "wb") as rec_fh:
@@ -1994,6 +2056,7 @@ def run_pass1(video: Path, cap, fps: float, W: int, H: int, max_frames: Optional
                         f"tracker IDs={len(idm.all_raw_ids)}")
     except KeyboardInterrupt:
         log(f"[pass 1/2] interrupted at frame {frame_idx}: finishing with the frames processed so far")
+        interrupted = True
     cap.release()
     rec = np.fromfile(rec_path, dtype=np.float32).reshape(-1, n_cols)
     rec_path.unlink()
@@ -2002,9 +2065,9 @@ def run_pass1(video: Path, cap, fps: float, W: int, H: int, max_frames: Optional
         f"in {pass1_sec:.0f}s")
     ns = len(idm.samples)
     return dict(
-        rec=rec, n_frames=frame_idx, pass1_sec=pass1_sec, tracker_desc=tracker_desc,
+        rec=rec, n_frames=frame_idx, pass1_sec=pass1_sec, tracker_desc=tracker_desc, interrupted=interrupted,
         s_frame=np.array([x[0] for x in idm.samples], np.int64), s_raw=np.array([x[1] for x in idm.samples], np.int64),
-        s_emb=np.array([x[2] for x in idm.samples], np.float16).reshape(ns, -1),
+        s_emb=np.array([x[2] for x in idm.samples], np.float16).reshape(ns, embedder.dim),
         s_col=np.array([x[3] for x in idm.samples], np.float32).reshape(ns, 30),
         s_bad=np.array([x[4] for x in idm.samples], bool),
         online=dict(merged={int(k): int(v) for k, v in idm.merged.items()}, events=idm.events, remaps=idm.remaps,
@@ -2101,7 +2164,7 @@ def main() -> int:
     cache_dir = out_dir / "cache"     # intermediate data (not needed to read the results)
     cache_dir.mkdir(exist_ok=True)
     data_path = cache_dir / f"{video.stem}_identity_data.npz"
-    signature = detection_signature(video, W, H, fps, max_frames)
+    signature = detection_signature(video, W, H, fps, max_frames, total)
     p1 = None
     if args.reuse_detections and data_path.exists():
         p1 = load_identity_data(data_path, signature)
@@ -2112,10 +2175,15 @@ def main() -> int:
             fl = to_floor(Hm, p1["rec"][:, [RC["anchor_x"], RC["anchor_y"]]].astype(np.float64))  # current calibration
             p1["rec"][:, RC["floor_x_raw"]], p1["rec"][:, RC["floor_y_raw"]] = fl[:, 0], fl[:, 1]
             log(f"[pass 1/2] reusing {data_path.name}: {p1['n_frames']} frames, {len(p1['rec'])} detections")
+            if p1.get("calibration") not in (None, json.dumps(calib, sort_keys=True)) and IDENTITY_MODE == "online":
+                log("[warn] the floor calibration changed since these detections were made: the online IDs (which "
+                    "use floor distances) were decided with the old one. Run without --reuse-detections to redo them.")
     if p1 is None:
         p1 = run_pass1(video, cap, fps, W, H, max_frames, Hm, out_dir, cache_dir)
-        save_identity_data(data_path, p1, signature, fps, W, H)
-    t0 = time.time() - p1["pass1_sec"]
+        p1["calibration"] = json.dumps(calib, sort_keys=True)
+        # an interrupted pass 1 is kept for inspection but never reused as if it covered the whole video
+        save_identity_data(data_path, p1, signature + ("|interrupted" if p1.get("interrupted") else ""), fps, W, H)
+    t0 = time.time() if p1.get("reused") else time.time() - p1["pass1_sec"]
     rec, n_frames, online = p1["rec"], p1["n_frames"], p1["online"]
     tracker_desc = p1["tracker_desc"]
 
@@ -2149,8 +2217,9 @@ def main() -> int:
                 f"({len(r['swap_cuts'])} cut at a likely ID swap) -> {r['people']} people "
                 f"(online mode: {len(set(online_final.tolist()))}); joins {r['joins_by_context']} in {r['seconds']}s")
             for j in r["joins"]:
-                log(f"[roster] join at t={j['t']:.2f}s -> #{j['stable_id']} ({j['context']}): similarity "
-                    f"{j['similarity']:.3f} >= {j['threshold']:.3f}")
+                log(f"[roster] join at t={j['t']:.2f}s -> #{j['stable_id']} ({j['context']}): "
+                    + (f"similarity {j['similarity']:.3f} >= {j['threshold']:.3f}" if j["similarity"] is not None
+                       else "no usable look; continues that track"))
             for i in np.unique(final):
                 trs = [k for k, g in enumerate(tr_final) if g == i]
                 extra[int(i)] = dict(joins=len(trs) - 1, tracklets=len(trs),
