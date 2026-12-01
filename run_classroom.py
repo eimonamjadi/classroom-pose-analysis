@@ -2366,7 +2366,7 @@ def main() -> int:
                              st.attuned_to_id if st and st.attuned_to_id is not None else "",
                              st.appearance if st else "", *kps])
             rendered += 1
-            if rendered % 100 == 0:
+            if rendered % 50 == 0 or rendered == n_frames:
                 log(f"[render] frame {rendered} t={t:.1f}s  {rendered / (time.time() - t2):.1f} fps")
     finally:
         cap.release()
