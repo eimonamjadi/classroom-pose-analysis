@@ -131,9 +131,9 @@ homography is written instead and a warning is printed. Edit it, because `MAX_DI
 - `<video>_trajectories_camera.png`: the same paths drawn over the first frame, in camera view.
 - `<video>_heatmap_floor.png`: where people spent their time on the floor.
 - `vlm_keyframes/`: the exact tagged JPEGs sent to Gemini, for auditing `id_mismatch` flags.
-- `cache/<video>_identity_data.npz`: pass 1's detections, appearance samples and online decisions, for
-  `--reuse-detections` and `tools/roster_offline.py` (not needed to read the results; the web app leaves it out of
-  the zip).
+- `cache/<video>_identity_data.npz`: pass 1's detections (boxes, keypoints), appearance embeddings and online
+  decisions, for `--reuse-detections` and `tools/roster_offline.py`. It holds numbers only, no images. The web app
+  puts it in the zip when it is under 200 MB.
 
 ## Web app: upload a video in the browser
 
@@ -242,8 +242,11 @@ the same time, and where each track ended and the next began.
      room of identical uniforms that raises the bar automatically; with distinct clothing it changes nothing;
    - **no rival:** nobody known to be different from one of the two may match the other nearly as well (within
      `ROSTER_MARGIN`). Ambiguous cases stay separate, which gives a new number rather than a wrong one.
-5. **Short pieces without a usable look** (a sliver at the frame edge, a fully hidden person) join the tracklet the
-   tracker itself continued, or an unambiguous handoff; otherwise they keep their own number.
+5. **Pieces without a usable look** (no clean crop: a sliver at the frame edge, or someone seen only behind another
+   person, whose crops mix both looks) are placed by time and place instead: they join the tracklet the tracker
+   itself continued, else an unambiguous handoff, else the only person last seen (or next seen) within `HIDDEN_SEC`
+   (10 s) and `HIDDEN_BODY` (2) body heights of where they appeared. If two people could be it, the piece keeps its
+   own number.
 6. **Numbering.** Final IDs are 1, 2, 3, ... in order of first appearance.
 
 Pass 2 then draws the videos and writes the tables with these IDs. The online layer still runs in pass 1, so the

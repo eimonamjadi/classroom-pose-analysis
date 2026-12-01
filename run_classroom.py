@@ -117,6 +117,8 @@ ROSTER_MARGIN = 0.03               # a join (outside handoffs) must beat the clo
 ROSTER_WALK_MPS = 2.5              # never join tracklets that would need walking faster than this ...
 ROSTER_WALK_SLACK_M = 1.5          # ... plus this slack (floor positions are approximate)
 ROSTER_NEG_MIN_SEC = 0.5           # two tracks seen together this long = known-different people (for the local check)
+HIDDEN_SEC = 10.0                  # a piece with no clean look (mostly hidden / cut off) joins the only person last seen
+HIDDEN_BODY = 2.0                  #   (or next seen) within this long and this many body heights of where it appeared
 
 # --- raised hand ---
 HAND_UP_SEC = 0.5                  # wrist-above-nose AND elbow-above-shoulder must hold this long to be reported
@@ -1190,11 +1192,17 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
     return pool, cuts
 
 
-def _tracklet_features(tr: Tracklet, rec: np.ndarray, emb: np.ndarray, col: np.ndarray, bad: np.ndarray) -> None:
+def _tracklet_features(tr: Tracklet, rec: np.ndarray, smp_frame: np.ndarray, emb: np.ndarray, col: np.ndarray,
+                       bad: np.ndarray) -> None:
     rows = tr.rows
     tr.f0, tr.f1 = int(rec[rows[0], RC["frame"]]), int(rec[rows[-1], RC["frame"]])
     clean = tr.samples[~bad[tr.samples]]
-    use = clean if len(clean) >= 2 else tr.samples
+    use = clean
+    if len(clean) < 2:  # prefer crops only cut off by the frame edge over crops covered by someone else
+        frames = rec[rows, RC["frame"]].astype(np.int64)
+        k = np.clip(np.searchsorted(frames, smp_frame[tr.samples]), 0, len(frames) - 1) if len(tr.samples) else []
+        uncovered = tr.samples[rec[rows[k], RC["occluded_frac"]] <= OCCLUDED_FRAC] if len(tr.samples) else tr.samples
+        use = uncovered if len(uncovered) >= 2 else tr.samples
     if len(use):
         tr.emb_sum = emb[use].astype(np.float64).sum(axis=0)
         tr.n_emb = len(use)
@@ -1224,10 +1232,21 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         ROSTER_MARGIN of how well they match each other).
     Similarity = cosine between the mean SigLIP clothing embeddings of the two groups."""
     t_start = time.time()
+    occl_col = rec[:, RC["occluded_frac"]]
+    fr_col = rec[:, RC["frame"]].astype(np.int64)
+
+    def covered_sample(t: Tracklet) -> np.ndarray:
+        """Per sample of t: was its crop covered by another detection (not just cut off by the frame edge)?"""
+        if not len(t.samples):
+            return np.zeros(0, bool)
+        frames = fr_col[t.rows]
+        k = np.clip(np.searchsorted(frames, smp_frame[t.samples]), 0, len(frames) - 1)
+        return occl_col[t.rows[k]] > OCCLUDED_FRAC
+
     tr0 = _make_tracklets(rec, smp_frame, smp_raw, fps)
     tracklets, cuts = _split_swaps(tr0, rec, smp_frame, emb, bad, fps)
     for tr in tracklets:
-        _tracklet_features(tr, rec, emb, col, bad)
+        _tracklet_features(tr, rec, smp_frame, emb, col, bad)
     n = len(tracklets)
     if n == 0:  # nobody was detected
         return (np.zeros(len(rec), np.int64), [], np.zeros(0, np.int64),
@@ -1263,8 +1282,11 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
 
     # ---- statistics for the report: different people vs the same person ----
     n_clean = np.array([int((~bad[t.samples]).sum()) for t in tracklets])
-    # appearance is usable if there are >= 2 clean crops, or >= 4 crops at all (2 s of a person always half hidden)
-    has = np.array([t.n_emb > 0 and (n_clean[i] >= 2 or t.n_emb >= 4) for i, t in enumerate(tracklets)], bool)
+    n_uncovered = np.array([int((~covered_sample(t)).sum()) for t in tracklets])
+    # appearance is usable with >= 2 clean crops, or >= 4 crops that are only cut off by the frame edge (partial but
+    # not mixed with anyone). A piece seen only behind someone has a look mixed with whoever was in front, so it is
+    # placed by where and when it appeared instead
+    has = np.array([t.n_emb > 0 and (n_clean[i] >= 2 or n_uncovered[i] >= 4) for i, t in enumerate(tracklets)], bool)
     U = np.zeros((n, emb.shape[1] if emb.ndim == 2 else 1))
     for i, t in enumerate(tracklets):
         if t.n_emb:
@@ -1394,14 +1416,26 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
                         reason="rival matches nearly as well" if S[a, b] >= thr[a, b] else "below threshold"))
         near_misses.sort(key=lambda d: d["similarity"] - d["threshold"], reverse=True)
 
-    # ---- short tracklets without a usable look (tiny, cut off by the frame edge or hidden): join the tracklet the
-    #      tracker itself continued (same tracker ID), else an unambiguous handoff; otherwise their own ID ----
+    # ---- pieces without a usable look (tiny, cut off by the frame edge or mostly hidden): join the tracklet the
+    #      tracker itself continued (same tracker ID), else an unambiguous handoff, else the only person last seen /
+    #      next seen there within HIDDEN_SEC; otherwise their own ID ----
     group_of = {}
     for g, m in enumerate(groups):
         for i in m:
             group_of[i] = g
     attached = 0
     resumed = handoff & (raw[:, None] == raw[None, :])
+
+    def near_in_time(i: int, j: int) -> bool:
+        """j ended <= HIDDEN_SEC before i started (or starts <= HIDDEN_SEC after i ended), near where i appeared."""
+        A, B = tracklets[i], tracklets[j]
+        if B.f1 < A.f0:
+            gap, d, h = A.f0 - B.f1, B.end_pt - A.start_pt, max(B.end_h, A.start_h, 1.0)
+        elif B.f0 > A.f1:
+            gap, d, h = B.f0 - A.f1, A.end_pt - B.start_pt, max(A.end_h, B.start_h, 1.0)
+        else:
+            return False
+        return gap <= HIDDEN_SEC * fps and float(np.linalg.norm(d)) <= HIDDEN_BODY * h
     for i in sorted(np.flatnonzero(~has), key=lambda i: tracklets[i].f0):
         allowed = lambda g: not any(cannot[i, j] or walk_veto[i, j] for j in groups[g])  # noqa: E731
         opts = {group_of[j] for j in np.flatnonzero(resumed[i]) if j in group_of}
@@ -1409,6 +1443,8 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         if len(opts) != 1:
             opts = {group_of[j] for j in np.flatnonzero(handoff[i]) if j in group_of}
             opts = {g for g in opts if allowed(g)}
+        if len(opts) != 1:
+            opts = {g for g in range(len(groups)) if allowed(g) and any(near_in_time(i, j) for j in groups[g])}
         if len(opts) == 1:
             g = opts.pop()
             joins.append(dict(frame=int(tracklets[i].f0), tracklets=[int(i)], into=int(groups[g][0]), similarity=None,

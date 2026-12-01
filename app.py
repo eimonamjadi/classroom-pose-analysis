@@ -166,8 +166,10 @@ def _finish(job: Path) -> dict:
     (job / "log.txt").write_text((job / "info.txt").read_text() + (job / "run.log").read_text())
     zip_path = job / f"{job.name}_results.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        cache = [p for p in out.glob("cache/*_identity_data.npz")]
+        small = sum(p.stat().st_size for p in cache) <= 200 * 2 ** 20   # numbers only (no images): lets the IDs be re-tuned
         for p in sorted(out.rglob("*")):
-            if p.is_file() and "cache" not in p.relative_to(out).parts:   # cache/: intermediate data only
+            if p.is_file() and ("cache" not in p.relative_to(out).parts or (small and p in cache)):
                 z.write(p, p.relative_to(out))
         z.write(job / "log.txt", "log.txt")
     result["zip"] = str(zip_path)
