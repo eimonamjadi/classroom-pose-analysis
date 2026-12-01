@@ -1048,12 +1048,12 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
         early = _unit(cs[ks] - cs[np.maximum(0, ks - 4)])          # look just before / just after each cut
         late = _unit(cs[np.minimum(nc, ks + 4)] - cs[ks])
         s_self = np.einsum("ij,ij->i", early, late)
-        # candidate cuts: dips in self-similarity below SPLIT_SIM (a swap makes one), lowest first; the first 6
-        # that have someone close enough to be swapped with are tested
+        # candidate cuts: every dip in self-similarity below SPLIT_SIM (a swap makes one), lowest first (a large
+        # safety cap only guards against pathological input)
         dip = (s_self < SPLIT_SIM) & (s_self <= np.r_[np.inf, s_self[:-1]]) & (s_self <= np.r_[s_self[1:], np.inf])
         best, tested = None, 0
         for c in np.flatnonzero(dip)[np.argsort(s_self[dip])]:
-            if tested >= 6:
+            if tested >= 64:
                 break
             k = int(ks[c])
             fa, fb = int(smp_frame[clean[k - 1]]), int(smp_frame[clean[k]])
@@ -1069,30 +1069,47 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
                 # earlier part looked like that person (a real swap; not a lookalike or a half-hidden crop)
                 gain = s_other - max(float(s_self[c]), float(early[c] @ look_o))
                 if gain >= SPLIT_MARGIN and (best is None or gain > best["gain"]):
-                    # a swap within the last / first m clean samples can lie beyond (fa, fb]: search to the end
+                    # a swap within the last / first m clean samples can lie beyond (fa, fb]: look for a jump of
+                    # the ground point up to the tracklet's end; without one, the closest approach in (fa, fb]
                     lo = int(fr[tr.rows[0]]) if c == 0 else fa
                     hi = int(fr[tr.rows[-1]]) if c == len(ks) - 1 else fb
-                    best = dict(gain=gain, f_cut=swap_frame(tr, o, lo, hi), fa=fa, fb=fb, s_self=float(s_self[c]),
+                    f_cut, kind = swap_frame(tr, o, lo, hi, fa, fb)
+                    best = dict(gain=gain, f_cut=f_cut, kind=kind, fa=fa, fb=fb, s_self=float(s_self[c]),
                                 s_other=s_other, neighbour=o)
         return best
 
-    def swap_frame(tr: Tracklet, o: Tracklet, fa: int, fb: int) -> int:
-        """Where in (fa, fb] the ID jumped: a sudden jump of tr's ground point, else where the two were closest."""
-        r = tr.rows[(fr[tr.rows] >= fa) & (fr[tr.rows] <= fb)]
-        before = tr.rows[fr[tr.rows] < fa]
+    def swap_frame(tr: Tracklet, o: Tracklet, lo: int, hi: int, fa: int, fb: int) -> tuple[int, str]:
+        """Where the ID jumped: a sudden jump of tr's ground point in [lo, hi], else where tr and o were closest
+        in (fa, fb], else the middle of (fa, fb]. Returns (first frame after the swap, how it was found)."""
+        r = tr.rows[(fr[tr.rows] >= lo) & (fr[tr.rows] <= hi)]
+        before = tr.rows[fr[tr.rows] < lo]
         if len(before):
             r = np.r_[before[-1:], r]
         if len(r) >= 2:
             step = np.linalg.norm(np.diff(ground[r], axis=0), axis=1)
             j = int(np.argmax(step))
             if step[j] > 0.5 * max(float(np.median(height[r])), 1.0):
-                return int(fr[r[j + 1]])
-        r = r[fr[r] > fa] if (fr[r] > fa).any() else r
+                return int(fr[r[j + 1]]), "jump"
+        return closest(tr, o, fa, fb)
+
+    def closest(tr: Tracklet, o: Tracklet, fa: int, fb: int) -> tuple[int, str]:
+        r = tr.rows[(fr[tr.rows] > fa) & (fr[tr.rows] <= fb)]
         ro = o.rows[(fr[o.rows] > fa) & (fr[o.rows] <= fb)]
         both, ia, ib = np.intersect1d(fr[r], fr[ro], return_indices=True) if len(r) and len(ro) else ([], [], [])
         if len(both):
-            return int(both[int(np.argmin(np.linalg.norm(ground[r[ia]] - ground[ro[ib]], axis=1)))])
-        return (fa + fb + 1) // 2
+            return int(both[int(np.argmin(np.linalg.norm(ground[r[ia]] - ground[ro[ib]], axis=1)))]), "closest"
+        return (fa + fb + 1) // 2, "middle"
+
+    def shared_frame(tr: Tracklet, c: dict, o: Tracklet, co: dict) -> int:
+        """Both tracklets of one swap are cut at the same frame (else the same person is detected twice in the
+        frames in between, and could never be joined again)."""
+        for x in (c, co):
+            if x["kind"] == "jump":
+                return x["f_cut"]
+        fa, fb = max(c["fa"], co["fa"]), min(c["fb"], co["fb"])
+        if fa >= fb:
+            fa, fb = min(c["fa"], co["fa"]), max(c["fb"], co["fb"])
+        return closest(tr, o, fa, fb)[0]
 
     def partner_cut(o: Tracklet, tr: Tracklet, c: dict) -> Optional[dict]:
         """After tr's ID jumped onto o's person, did o's ID jump onto tr's person at the same time? Returns o's cut."""
@@ -1110,16 +1127,16 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
 
     def cut_at(tr: Tracklet, f_cut: int) -> list[Tracklet]:
         left, right = tr.rows[fr[tr.rows] < f_cut], tr.rows[fr[tr.rows] >= f_cut]
-        if not len(left) or not len(right):
-            return [tr]
         sl, sr = tr.samples[smp_frame[tr.samples] < f_cut], tr.samples[smp_frame[tr.samples] >= f_cut]
+        if len(left) < m or len(right) < m or not len(sl) or not len(sr):
+            return [tr]                    # never leave a sliver without an appearance sample
         origin = tr.split_from if tr.split_from is not None else tr.tid
         return [Tracklet(tid=tr.tid, raw=tr.raw, rows=left, samples=sl, split_from=origin),
                 Tracklet(tid=tr.tid, raw=tr.raw, rows=right, samples=sr, split_from=origin)]
 
     pool, cuts = list(tracklets), []
     sample_gap = max(1, int(round(ROSTER_SAMPLE_SEC * fps)))
-    max_rounds = max(3, int((~bad).sum()) // (2 * m) + 1)   # every cut needs >= m clean samples on each side
+    max_rounds = max(3, len(smp_frame) // (2 * m) + 1)  # safety cap: every cut leaves samples on both sides
     for _ in range(max_rounds):
         found: dict[int, tuple[Tracklet, list[dict]]] = {}
         span = np.array([[fr[t.rows[0]], fr[t.rows[-1]]] for t in pool], np.int64).reshape(-1, 2)
@@ -1127,9 +1144,16 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
             c = find_cut(tr, pool, span)
             if c is not None:
                 found[id(tr)] = (tr, [c])
+        own = {k: v[1][0] for k, v in found.items()}
         for tr, cs in list(found.values()):
-            o = cs[0]["neighbour"]
-            pc = partner_cut(o, tr, cs[0])
+            c, o = cs[0], cs[0]["neighbour"]
+            co = own.get(id(o))
+            if co is not None and co["neighbour"] is tr:
+                # both sides found the swap themselves: one shared frame (when the two found the same swap)
+                if max(c["fa"], co["fa"]) <= min(c["fb"], co["fb"]) + sample_gap:
+                    c["f_cut"] = co["f_cut"] = shared_frame(tr, c, o, co)
+                continue
+            pc = partner_cut(o, tr, c)
             if pc is not None:
                 found.setdefault(id(o), (o, []))[1].append(pc)
         new_pool, n_split = [], 0

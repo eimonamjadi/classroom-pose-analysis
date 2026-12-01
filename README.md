@@ -233,7 +233,7 @@ the same time, and where each track ended and the next began.
 
      | context | threshold |
      |---|---|
-     | handoff: B starts <= `HANDOFF_SEC` after A ended, within `HANDOFF_BODY` body heights of where A ended (or the tracker resumed the same ID) | `ROSTER_SIM_HANDOFF` (0.85) |
+     | handoff: B starts <= `HANDOFF_SEC` after A ended, within `HANDOFF_BODY` body heights of where A ended (or the tracker resumed the same ID); the two tracklets that meet there must themselves reach the threshold too | `ROSTER_SIM_HANDOFF` (0.85) |
      | anywhere else, e.g. someone who left the frame and came back elsewhere | `ROSTER_SIM` (0.95) |
      | same, when both were seen next to at least `ROSTER_MIN_CONTEMP` other people | `ROSTER_SIM_INFORMED` (0.92) |
 
@@ -308,7 +308,8 @@ All tunables are constants at the top of `run_classroom.py`.
 
 Start from `roster` in the events JSON (also printed by `tools/roster_offline.py`):
 - `joins`: every join with its similarity, the threshold it had to clear and the context (`handoff`, `informed`,
-  `return`).
+  `return`, or `no-look`: a short piece without a usable crop that joined the track the tracker continued; its
+  similarity and threshold are empty).
 - `near_misses`: pairs left apart that came closest, with the reason (`below threshold` or `rival matches nearly
   as well`).
 - `different_people_similarity` (pairs seen together) vs `same_tracklet_halves_similarity`: how separable the
@@ -325,7 +326,7 @@ python tools/roster_offline.py roster --data output/class/cache/class_identity_d
 | a person who came back still gets a new number; `near_misses` shows them `below threshold` | lower `ROSTER_SIM` (0.95 -> 0.93) or `ROSTER_SIM_INFORMED` (0.92 -> 0.90). Keep `ROSTER_SIM` above the highest `different_people_similarity` you see |
 | same, with reason `rival matches nearly as well` | two people look alike; lowering `ROSTER_MARGIN` (0.03 -> 0.02) accepts more ambiguity (risk: a wrong join) |
 | new numbers after short occlusions (handoffs) | lower `ROSTER_SIM_HANDOFF`, raise `HANDOFF_SEC` / `HANDOFF_BODY` |
-| two different people share a number | raise `ROSTER_SIM` / `ROSTER_SIM_INFORMED` / `ROSTER_MARGIN`; check `joins` for the join that did it |
+| two different people share a number | find the join that did it in `joins`: for context `handoff` raise `ROSTER_SIM_HANDOFF` (or lower `HANDOFF_SEC` / `HANDOFF_BODY`); for `return` / `informed` raise `ROSTER_SIM` / `ROSTER_SIM_INFORMED` / `ROSTER_MARGIN` |
 | a number jumps from one person to another during a crossing | lower `SPLIT_MARGIN` (0.05 -> 0.03) or raise `SPLIT_NEAR_BODY`; check `swap_cuts` |
 | a person's number changes right after someone passes in front of them | a false swap cut: raise `SPLIT_MARGIN` |
 | joins blocked because floor positions jump (bad calibration) | fix the calibration, or raise `ROSTER_WALK_SLACK_M` |
