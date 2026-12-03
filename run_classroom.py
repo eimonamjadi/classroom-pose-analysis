@@ -951,7 +951,8 @@ def load_identity_data(path: Path, signature: Optional[str] = None) -> Optional[
     return dict(rec=d["rec"].copy(), n_frames=n_frames, pass1_sec=float(get("pass1_sec", 0.0)),
                 tracker_desc=str(get("tracker_desc", "?")), s_frame=d["sample_frame"], s_raw=d["sample_raw"],
                 s_emb=d["sample_emb"], s_col=d["sample_color"], s_bad=d["sample_bad"], online=online,
-                fps=float(d["fps"]), reused=True, calibration=str(get("calibration", "")) or None)
+                fps=float(d["fps"]), reused=True, calibration=str(get("calibration", "")) or None,
+                size=tuple(int(v) for v in get("size", [0, 0])))
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -977,6 +978,71 @@ class Tracklet:
     end_h: float = 0.0
     start_floor: Optional[np.ndarray] = None
     end_floor: Optional[np.ndarray] = None
+
+
+def body_coverage(rec: np.ndarray, rows: np.ndarray, W: int, H: int, scale: int = 8) -> np.ndarray:
+    """For the given detection rows: fraction of each one's body crop (shoulder line down, as embedded) covered by
+    the BODY of someone in front of it (feet lower in the image = closer to the camera). A body is the convex hull of
+    its confident pose keypoints, widened by about a head; boxes are not used, because a large box of a person close
+    to the camera also contains the people visible beside and above them."""
+    out = np.zeros(len(rows))
+    if not len(rows):
+        return out
+    fr = rec[:, RC["frame"]].astype(np.int64)
+    gw, gh = max(1, W // scale), max(1, H // scale)
+    want = {}
+    for k, r in enumerate(rows):
+        want.setdefault(int(fr[r]), []).append((k, int(r)))
+    starts = np.searchsorted(fr, sorted(want))
+    for f, lo in zip(sorted(want), starts):
+        hi = lo
+        while hi < len(fr) and fr[hi] == f:
+            hi += 1
+        idx = np.arange(lo, hi)
+        boxes = rec[idx][:, [RC["x1"], RC["y1"], RC["x2"], RC["y2"]]].astype(np.float64)
+        kp = rec[idx, RC["kp0_x"]:].reshape(-1, 17, 3).astype(np.float64)
+        masks = []
+        for b, k3 in zip(boxes, kp):
+            m = np.zeros((gh, gw), np.uint8)
+            vis = k3[k3[:, 2] > KP_CONF][:, :2]
+            h = b[3] - b[1]
+            if len(vis) >= 3:
+                r_ = 0.08 * h
+                pts = np.concatenate([vis + [dx, dy] for dx, dy in ((r_, 0), (-r_, 0), (0, r_), (0, -r_))])
+                edge = EDGE_MARGIN_FRAC * min(W, H)              # cut off by a frame edge: the body goes on there
+                xs, ys = vis[:, 0], vis[:, 1]
+                if b[3] >= H - edge:
+                    pts = np.vstack([pts, [[xs.min() - r_, H], [xs.max() + r_, H]]])
+                if b[0] <= edge:
+                    pts = np.vstack([pts, [[0, ys.min()], [0, max(ys.max(), b[3])]]])
+                if b[2] >= W - edge:
+                    pts = np.vstack([pts, [[W, ys.min()], [W, max(ys.max(), b[3])]]])
+                hull = cv2.convexHull((pts / scale).astype(np.int32))
+                cv2.fillConvexPoly(m, hull, 1)
+                inside = np.zeros_like(m)                      # a body never reaches outside its own box
+                cv2.rectangle(inside, (int(b[0] / scale), int(b[1] / scale)), (int(b[2] / scale), int(b[3] / scale)), 1, -1)
+                m &= inside
+            else:
+                w = b[2] - b[0]
+                cv2.rectangle(m, (int((b[0] + 0.15 * w) / scale), int(b[1] / scale)),
+                              (int((b[2] - 0.15 * w) / scale), int(b[3] / scale)), 1, -1)
+            masks.append(m.astype(bool))
+        order = np.argsort(-boxes[:, 3])                      # front (lowest feet) first
+        front = np.zeros((gh, gw), bool)
+        cover_of = {}
+        for pos, j in enumerate(order):
+            cover_of[j] = front.copy()                         # bodies of everyone in front of j
+            front |= masks[j]
+        for k, r in want[f]:
+            j = int(r - lo)
+            b, k3 = boxes[j], kp[j]
+            sh = [k3[q][1] for q in (KP["l_sh"], KP["r_sh"]) if k3[q][2] > KP_CONF]
+            top = min(sh) if sh else b[1] + 0.3 * (b[3] - b[1])
+            x0, x1 = int(max(0, b[0]) / scale), int(min(W, b[2]) / scale) + 1
+            y0, y1 = int(max(0, top) / scale), int(min(H, b[3]) / scale) + 1
+            region = cover_of[j][y0:y1, x0:x1]
+            out[k] = float(region.mean()) if region.size else 0.0
+    return out
 
 
 def _make_tracklets(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, fps: float) -> list[Tracklet]:
@@ -1192,16 +1258,14 @@ def _split_swaps(tracklets: list[Tracklet], rec: np.ndarray, smp_frame: np.ndarr
     return pool, cuts
 
 
-def _tracklet_features(tr: Tracklet, rec: np.ndarray, smp_frame: np.ndarray, emb: np.ndarray, col: np.ndarray,
+def _tracklet_features(tr: Tracklet, rec: np.ndarray, covered: np.ndarray, emb: np.ndarray, col: np.ndarray,
                        bad: np.ndarray) -> None:
     rows = tr.rows
     tr.f0, tr.f1 = int(rec[rows[0], RC["frame"]]), int(rec[rows[-1], RC["frame"]])
     clean = tr.samples[~bad[tr.samples]]
     use = clean
     if len(clean) < 2:  # prefer crops only cut off by the frame edge over crops covered by someone else
-        frames = rec[rows, RC["frame"]].astype(np.int64)
-        k = np.clip(np.searchsorted(frames, smp_frame[tr.samples]), 0, len(frames) - 1) if len(tr.samples) else []
-        uncovered = tr.samples[rec[rows[k], RC["occluded_frac"]] <= OCCLUDED_FRAC] if len(tr.samples) else tr.samples
+        uncovered = tr.samples[~covered[tr.samples]]
         use = uncovered if len(uncovered) >= 2 else tr.samples
     if len(use):
         tr.emb_sum = emb[use].astype(np.float64).sum(axis=0)
@@ -1217,7 +1281,8 @@ def _tracklet_features(tr: Tracklet, rec: np.ndarray, smp_frame: np.ndarray, emb
 
 
 def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, emb: np.ndarray, col: np.ndarray,
-                 bad: np.ndarray, fps: float) -> tuple[np.ndarray, list[Tracklet], np.ndarray, dict]:
+                 bad: np.ndarray, fps: float, frame_size: Optional[tuple[int, int]] = None
+                 ) -> tuple[np.ndarray, list[Tracklet], np.ndarray, dict]:
     """Group the tracklets of the whole video into people. Returns (final ID per detection record, tracklets,
     final ID per tracklet, report). Final IDs are 1..K in order of first appearance.
 
@@ -1232,21 +1297,35 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         ROSTER_MARGIN of how well they match each other).
     Similarity = cosine between the mean SigLIP clothing embeddings of the two groups."""
     t_start = time.time()
-    occl_col = rec[:, RC["occluded_frac"]]
+    # which appearance samples are hidden behind someone: judged by body shapes (pose keypoints) of the people in
+    # front, not by box overlap (pass 1's quick test), which flags everyone standing beside / behind a large box
     fr_col = rec[:, RC["frame"]].astype(np.int64)
+    W, H = frame_size if frame_size else (int(np.ceil(rec[:, RC["x2"]].max())) if len(rec) else 1,
+                                          int(np.ceil(rec[:, RC["y2"]].max())) if len(rec) else 1)
+    srow = np.full(len(smp_frame), -1, np.int64)
+    if len(rec) and len(smp_frame):
+        o = np.lexsort((fr_col, rec[:, RC["raw_id"]]))
+        keys = rec[o, RC["raw_id"]].astype(np.int64) * (10 ** 9) + fr_col[o]
+        q = smp_raw.astype(np.int64) * (10 ** 9) + smp_frame.astype(np.int64)
+        pos = np.clip(np.searchsorted(keys, q), 0, len(keys) - 1)
+        found = keys[pos] == q
+        srow[found] = o[pos[found]]
+    have = srow >= 0
+    covered = np.zeros(len(smp_frame), bool)
+    if have.any():
+        covered[have] = body_coverage(rec, srow[have], W, H) > OCCLUDED_FRAC
+        cut = np.zeros(len(smp_frame), bool)
+        cut[have] = rec[srow[have], RC["truncated"]] > 0.5
+        bad = np.where(have, covered | cut, bad)
 
     def covered_sample(t: Tracklet) -> np.ndarray:
-        """Per sample of t: was its crop covered by another detection (not just cut off by the frame edge)?"""
-        if not len(t.samples):
-            return np.zeros(0, bool)
-        frames = fr_col[t.rows]
-        k = np.clip(np.searchsorted(frames, smp_frame[t.samples]), 0, len(frames) - 1)
-        return occl_col[t.rows[k]] > OCCLUDED_FRAC
+        """Per sample of t: was its crop covered by someone in front (not just cut off by the frame edge)?"""
+        return covered[t.samples]
 
     tr0 = _make_tracklets(rec, smp_frame, smp_raw, fps)
     tracklets, cuts = _split_swaps(tr0, rec, smp_frame, emb, bad, fps)
     for tr in tracklets:
-        _tracklet_features(tr, rec, smp_frame, emb, col, bad)
+        _tracklet_features(tr, rec, covered, emb, col, bad)
     n = len(tracklets)
     if n == 0:  # nobody was detected
         return (np.zeros(len(rec), np.int64), [], np.zeros(0, np.int64),
@@ -2269,7 +2348,8 @@ def main() -> int:
     if IDENTITY_MODE == "roster":
         try:
             final, tracklets, tr_final, roster_report = build_roster(
-                rec, p1["s_frame"], p1["s_raw"], p1["s_emb"].astype(np.float32), p1["s_col"], p1["s_bad"], fps)
+                rec, p1["s_frame"], p1["s_raw"], p1["s_emb"].astype(np.float32), p1["s_col"], p1["s_bad"], fps,
+                frame_size=(W, H))
             for i, tr in enumerate(tracklets):
                 tracklet_col[tr.rows] = i
             r = roster_report

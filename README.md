@@ -225,7 +225,10 @@ the same time, and where each track ended and the next began.
    first person. The cut is placed where the track jumps, or where the two were closest.
 3. **Appearance per tracklet.** The mean of its SigLIP clothing embeddings (crops from the shoulders down, taken
    every `ROSTER_SAMPLE_SEC`; crops covered by another person or cut off by the frame edge are left out when there
-   are enough clean ones).
+   are enough clean ones). "Covered" means more than `OCCLUDED_FRAC` of the crop lies behind the **body** of
+   someone in front (their pose keypoints, widened by about a head, clipped to their box). Box overlap alone is not
+   used here: with a low camera, a student close to the lens has a box that also contains everyone visible beside
+   and above them.
 4. **Grouping.** Tracklets are joined into people, most convincing first. Two groups can only be joined if:
    - they were **never detected in the same frame** (two boxes at once are two people);
    - the move between them is **walkable**: at most `ROSTER_WALK_MPS` plus `ROSTER_WALK_SLACK_M` of slack;
