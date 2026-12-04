@@ -102,6 +102,10 @@ IDENTITY_MODE = "roster"           # "roster": learn the people from the whole v
                                    #   the frame-by-frame IDs (both run the same two passes)
 ROSTER_SAMPLE_SEC = 0.5            # pass 1 keeps an appearance sample (SigLIP + clothing colours) per track this often
 TRACKLET_GAP_SEC = 0.5             # a tracker ID that disappears longer than this and comes back = a new tracklet
+SEGMENTER = "auto"                 # cut each person out (SAM 2 masks) before taking appearance samples: "sam2",
+                                   #   "none", or "auto" (= sam2 when a GPU is available; slow on CPU)
+SAM_MODEL = "sam2.1_b.pt"          # Ultralytics SAM 2 weights, downloaded on first use (sam2.1_t.pt: faster, coarser)
+MASK_FILL = (124, 116, 104)        # colour put where a sample crop is not the person (neutral grey)
 SPLIT_SIM = 0.90                   # tracker swap check: a tracklet whose earlier and later parts look less alike ...
 SPLIT_MARGIN = 0.05                # ... is cut if its later part looks this much more like a person who was right
                                    #   there (within SPLIT_NEAR_BODY body heights) just before, than like itself
@@ -476,10 +480,41 @@ class AppearanceEmbedder:
         return feats.float().cpu().numpy()
 
 
+class PersonSegmenter:
+    """SAM 2 person masks from box prompts (Ultralytics). Used only on the frames where appearance samples are
+    taken, so a person's crop holds only that person: not the desk, the wall or whoever stands in front."""
+
+    def __init__(self, weights: str = SAM_MODEL):
+        from ultralytics import SAM
+        self.model = SAM(weights)
+        self.calls, self.seconds = 0, 0.0
+
+    def masks(self, frame: np.ndarray, boxes: np.ndarray) -> np.ndarray:
+        h, w = frame.shape[:2]
+        if not len(boxes):
+            return np.zeros((0, h, w), bool)
+        t0 = time.time()
+        res = self.model(frame, bboxes=np.asarray(boxes, dtype=np.float64).tolist(), verbose=False)[0]
+        self.calls += 1
+        self.seconds += time.time() - t0
+        if res.masks is None or len(res.masks.data) != len(boxes):
+            return np.zeros((len(boxes), h, w), bool)
+        m = res.masks.data.cpu().numpy() > 0.5
+        if m.shape[1:] != (h, w):
+            m = np.stack([cv2.resize(x.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0 for x in m])
+        return m
+
+
 def appearance_crop(frame: np.ndarray, box, kp_xy: np.ndarray, kp_conf: np.ndarray) -> Optional[np.ndarray]:
     """Person crop for the appearance embedding. EMBED_CROP='body' drops the head (starts at the shoulder line)
     so the embedding keys on clothing and contains no facial information."""
-    h, w = frame.shape[:2]
+    b = appearance_crop_box(frame.shape, box, kp_xy, kp_conf)
+    return None if b is None else frame[b[1]:b[3], b[0]:b[2]]
+
+
+def appearance_crop_box(shape, box, kp_xy: np.ndarray, kp_conf: np.ndarray) -> Optional[tuple[int, int, int, int]]:
+    """(x1, y1, x2, y2) of the appearance crop (see appearance_crop), or None if too small."""
+    h, w = shape[:2]
     x1, y1, x2, y2 = (int(round(v)) for v in box)
     x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
     if EMBED_CROP == "body":
@@ -493,7 +528,7 @@ def appearance_crop(frame: np.ndarray, box, kp_xy: np.ndarray, kp_conf: np.ndarr
         y1 = int(max(y1, min(top, y2 - MIN_CROP_PX)))
     if x2 - x1 < MIN_CROP_PX or y2 - y1 < MIN_CROP_PX:
         return None
-    return frame[y1:y2, x1:x2]
+    return x1, y1, x2, y2
 
 
 def color_signature(frame: np.ndarray, box, kp_xy: np.ndarray, kp_conf: np.ndarray) -> np.ndarray:
@@ -655,6 +690,8 @@ class IdentityManager:
         self.samples: list[tuple] = []         # (frame, raw_id, embedding fp16, colour signature, bad crop)
         self.last_sample_t: dict[int, float] = {}
         self.raw_last_seen: dict[int, float] = {}
+        self.segmenter: Optional[PersonSegmenter] = None   # with masks: samples at a common tick, masked crops
+        self.sample_tick = 0                               # frames between those ticks
 
     # ---- helpers ----
     def _gallery_update(self, ident: Identity, emb: np.ndarray) -> None:
@@ -712,6 +749,36 @@ class IdentityManager:
         if emb is not None:
             self._gallery_update(into, emb)
 
+    def _record_masked_samples(self, frame_idx: int, frame: np.ndarray, raw_ids: np.ndarray, xyxy: np.ndarray,
+                               kp_xy: np.ndarray, kp_conf: np.ndarray, due: set[int]) -> None:
+        """One SAM 2 call for everyone in the frame; each sample crop keeps only that person's pixels, and its cover =
+        the part of the crop that lies behind the masks of people in front (lower box bottom = closer)."""
+        masks = self.segmenter.masks(frame, xyxy)
+        cut = truncated(xyxy, frame.shape[1], frame.shape[0])
+        fill = np.array(MASK_FILL, np.uint8)
+        crops, info = [], []
+        for i in sorted(due):
+            b = appearance_crop_box(frame.shape, xyxy[i], kp_xy[i], kp_conf[i])
+            if b is None:
+                continue
+            x1, y1, x2, y2 = b
+            c = frame[y1:y2, x1:x2].copy()
+            own = masks[i, y1:y2, x1:x2] if i < len(masks) else np.zeros(c.shape[:2], bool)
+            front = np.zeros(c.shape[:2], bool)
+            for o in range(len(masks)):
+                if o != i and xyxy[o][3] > xyxy[i][3]:
+                    front |= masks[o, y1:y2, x1:x2]
+            cover = float(front.mean())
+            if own.mean() >= 0.05:              # a usable mask (else keep the plain crop)
+                c[~own] = fill
+            crops.append(c)
+            info.append((i, cover))
+        embs = self.embedder.embed(crops)
+        for e, (i, cover) in zip(embs, info):
+            self.samples.append((frame_idx, int(raw_ids[i]), e.astype(np.float16),
+                                 color_signature(frame, xyxy[i], kp_xy[i], kp_conf[i]),
+                                 bool(cover > OCCLUDED_FRAC or cut[i]), cover))
+
     # ---- per-frame update ----
     def update(self, frame_idx: int, t: float, frame: np.ndarray, raw_ids: np.ndarray, xyxy: np.ndarray,
                kp_xy: np.ndarray, kp_conf: np.ndarray, floor_raw: np.ndarray,
@@ -740,7 +807,13 @@ class IdentityManager:
                        and t - self.ids[sids[i]].last_embed_t >= EMBED_REFRESH_SEC]
         want = new_idx + pending_idx + refresh_idx
         sample_due: set[int] = set()
-        if self.record_samples:  # roster mode: an appearance sample per tracker ID every ROSTER_SAMPLE_SEC (any crop)
+        masked_samples = self.record_samples and self.segmenter is not None and self.sample_tick > 0
+        if masked_samples:  # with person masks: everyone is sampled together every ROSTER_SAMPLE_SEC (one SAM call)
+            for i in range(n):
+                self.raw_last_seen[int(raw_ids[i])] = t
+            if frame_idx % self.sample_tick == 0:
+                sample_due = set(range(n))
+        elif self.record_samples:  # an appearance sample per tracker ID every ROSTER_SAMPLE_SEC (any crop)
             for i in range(n):
                 raw = int(raw_ids[i])
                 back = t - self.raw_last_seen.get(raw, -1e9) > TRACKLET_GAP_SEC   # (re)started: sample at once
@@ -750,6 +823,9 @@ class IdentityManager:
                 self.raw_last_seen[raw] = t
             chosen = set(want)
             want += [i for i in sorted(sample_due) if i not in chosen]
+        if masked_samples and sample_due:
+            self._record_masked_samples(frame_idx, frame, raw_ids, xyxy, kp_xy, kp_conf, sample_due)
+            sample_due = set()
         crops, owners = [], []
         for i in want:
             c = appearance_crop(frame, xyxy[i], kp_xy[i], kp_conf[i])
@@ -764,7 +840,7 @@ class IdentityManager:
                 raw = int(raw_ids[i])
                 self.last_sample_t[raw] = t
                 self.samples.append((frame_idx, raw, e.astype(np.float16),
-                                     color_signature(frame, xyxy[i], kp_xy[i], kp_conf[i]), bool(bad[i])))
+                                     color_signature(frame, xyxy[i], kp_xy[i], kp_conf[i]), bool(bad[i]), -1.0))
 
         # ---- gallery refresh (skip if the crop no longer looks like this ID: possible swap) ----
         for i in refresh_idx:
@@ -927,7 +1003,8 @@ def save_identity_data(path: Path, p1: dict, signature: str, fps: float, W: int,
     and pass 2 can be re-run without detecting again (--reuse-detections, tools/roster_offline.py)."""
     np.savez(path, rec=p1["rec"], rec_cols=np.array(REC_COLS), sample_frame=p1["s_frame"].astype(np.int64),
              sample_raw=p1["s_raw"].astype(np.int64), sample_emb=p1["s_emb"].astype(np.float16),
-             sample_color=p1["s_col"].astype(np.float32), sample_bad=p1["s_bad"].astype(bool), fps=fps,
+             sample_color=p1["s_col"].astype(np.float32), sample_bad=p1["s_bad"].astype(bool),
+             sample_cover=np.asarray(p1.get("s_cover", np.full(len(p1["s_frame"]), -1.0)), np.float32), fps=fps,
              size=np.array([W, H]), n_frames=p1["n_frames"], signature=signature,
              online=json.dumps(p1["online"], default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)),
              tracker_desc=p1["tracker_desc"], pass1_sec=p1["pass1_sec"],
@@ -951,6 +1028,7 @@ def load_identity_data(path: Path, signature: Optional[str] = None) -> Optional[
     return dict(rec=d["rec"].copy(), n_frames=n_frames, pass1_sec=float(get("pass1_sec", 0.0)),
                 tracker_desc=str(get("tracker_desc", "?")), s_frame=d["sample_frame"], s_raw=d["sample_raw"],
                 s_emb=d["sample_emb"], s_col=d["sample_color"], s_bad=d["sample_bad"], online=online,
+                s_cover=get("sample_cover", np.full(len(d["sample_frame"]), -1.0, np.float32)),
                 fps=float(d["fps"]), reused=True, calibration=str(get("calibration", "")) or None,
                 size=tuple(int(v) for v in get("size", [0, 0])))
 
@@ -1281,8 +1359,8 @@ def _tracklet_features(tr: Tracklet, rec: np.ndarray, covered: np.ndarray, emb: 
 
 
 def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, emb: np.ndarray, col: np.ndarray,
-                 bad: np.ndarray, fps: float, frame_size: Optional[tuple[int, int]] = None
-                 ) -> tuple[np.ndarray, list[Tracklet], np.ndarray, dict]:
+                 bad: np.ndarray, fps: float, frame_size: Optional[tuple[int, int]] = None,
+                 cover: Optional[np.ndarray] = None) -> tuple[np.ndarray, list[Tracklet], np.ndarray, dict]:
     """Group the tracklets of the whole video into people. Returns (final ID per detection record, tracklets,
     final ID per tracklet, report). Final IDs are 1..K in order of first appearance.
 
@@ -1312,8 +1390,14 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         srow[found] = o[pos[found]]
     have = srow >= 0
     covered = np.zeros(len(smp_frame), bool)
+    masked = (np.asarray(cover) >= 0) if cover is not None and len(cover) == len(smp_frame) else \
+        np.zeros(len(smp_frame), bool)
+    if masked.any():                                   # measured with SAM 2 masks in pass 1
+        covered[masked] = np.asarray(cover)[masked] > OCCLUDED_FRAC
+    est = have & ~masked                               # otherwise estimated from pose keypoints
+    if est.any():
+        covered[est] = body_coverage(rec, srow[est], W, H) > OCCLUDED_FRAC
     if have.any():
-        covered[have] = body_coverage(rec, srow[have], W, H) > OCCLUDED_FRAC
         cut = np.zeros(len(smp_frame), bool)
         cut[have] = rec[srow[have], RC["truncated"]] > 0.5
         bad = np.where(have, covered | cut, bad)
@@ -1409,11 +1493,13 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         thr = np.where(HO, ROSTER_SIM_HANDOFF, np.maximum(base, near_diff + ROSTER_MARGIN))
         return local, base, thr, HO
 
-    def rivals(a: int, b: int) -> bool:
-        """Someone known to be different from a (or b) who matches b (or a) nearly as well as they match each other."""
+    def rivals(a: int, b: int, thr: np.ndarray) -> bool:
+        """Someone known to be different from a (or b) who matches b (or a) nearly as well as they match each other,
+        AND could itself be joined with b (or a): within ROSTER_MARGIN of its own threshold for that pair (e.g. not a
+        person seen elsewhere who would need the higher 'return' bar to compete with a handoff)."""
         s_ab = S[a, b]
-        ra = alive & KD[a] & ~CL[b] & (S[b] >= s_ab - ROSTER_MARGIN)
-        rb = alive & KD[b] & ~CL[a] & (S[a] >= s_ab - ROSTER_MARGIN)
+        ra = alive & KD[a] & ~CL[b] & (S[b] >= s_ab - ROSTER_MARGIN) & (S[b] >= thr[b] - ROSTER_MARGIN)
+        rb = alive & KD[b] & ~CL[a] & (S[a] >= s_ab - ROSTER_MARGIN) & (S[a] >= thr[a] - ROSTER_MARGIN)
         ra[[a, b]] = rb[[a, b]] = False
         return bool(ra.any() or rb.any())
 
@@ -1434,7 +1520,7 @@ def build_roster(rec: np.ndarray, smp_frame: np.ndarray, smp_raw: np.ndarray, em
         for ci in np.argsort(-marg):
             a, b = (int(v) for v in cand[ci])
             s_ab = S[a, b]
-            if rivals(a, b):
+            if rivals(a, b, thr):
                 continue
             first_a = min(tracklets[idx[i]].f0 for i in members[a])
             first_b = min(tracklets[idx[i]].f0 for i in members[b])
@@ -2086,6 +2172,14 @@ def write_trajectory_maps(rows: list[dict], idents: dict[int, Identity], calib: 
     return paths
 
 
+def resolved_segmenter() -> str:
+    """SEGMENTER with "auto" resolved: SAM 2 masks only when a GPU is available (on CPU it adds ~2 s per sample
+    frame, i.e. ~4 s per second of video)."""
+    if SEGMENTER == "auto":
+        return "sam2" if torch.cuda.is_available() else "none"
+    return SEGMENTER
+
+
 def detection_signature(video: Path, W: int, H: int, fps: float, max_frames: Optional[int], total: int) -> str:
     """Settings that change pass 1 (detection, tracking, online identities, appearance samples). Identity data saved
     with the same signature can be reused (--reuse-detections); roster, radar, hands, VLM and output settings can
@@ -2097,6 +2191,9 @@ def detection_signature(video: Path, W: int, H: int, fps: float, max_frames: Opt
             "SEAT_DWELL_SEC", "SEAT_RADIUS", "SEAT_MATCH_DIST", "SEAT_MIN_SIM", "SEAT_CLAIM_WINDOW_SEC", "DRIFT_SIM",
             "MIN_CROP_PX", "ROSTER_SAMPLE_SEC", "TRACKLET_GAP_SEC", "HIP_TO_FLOOR", "RADAR_EMA_ALPHA")
     sig = {k: globals()[k] for k in keys}
+    sig.update(segmenter=resolved_segmenter())
+    if sig["segmenter"] == "sam2":
+        sig.update(sam_model=Path(SAM_MODEL).name, mask_fill=list(MASK_FILL))
     sig.update(video=video.name, video_bytes=video.stat().st_size, frames=total, size=[W, H], fps=round(fps, 3),
                max_frames=max_frames, siglip=Path(SIGLIP_MODEL).name, rec_cols=len(REC_COLS))
     return json.dumps(sig, sort_keys=True)
@@ -2122,6 +2219,13 @@ def run_pass1(video: Path, cap, fps: float, W: int, H: int, max_frames: Optional
     log(f"[identity] SigLIP {SIGLIP_MODEL} on {embedder.device}")
     idm = IdentityManager(embedder)
     idm.record_samples = True          # cheap; lets either identity mode use (and reuse) this pass
+    if resolved_segmenter() == "sam2":
+        idm.segmenter = PersonSegmenter(SAM_MODEL)
+        idm.sample_tick = max(1, int(round(ROSTER_SAMPLE_SEC * fps)))
+        log(f"[identity] SAM 2 person masks ({SAM_MODEL}) for the appearance samples, every {idm.sample_tick} frames")
+    else:
+        log("[identity] no person masks for the appearance samples" + (" (no GPU: --segmenter sam2 to force)"
+                                                                         if SEGMENTER == "auto" else ""))
     smoother1 = FloorSmoother(RADAR_EMA_ALPHA)
     rec_path = cache_dir / f"{video.stem}_detections.f32"
     n_cols = len(REC_COLS)
@@ -2209,8 +2313,11 @@ def run_pass1(video: Path, cap, fps: float, W: int, H: int, max_frames: Optional
         s_emb=np.array([x[2] for x in idm.samples], np.float16).reshape(ns, embedder.dim),
         s_col=np.array([x[3] for x in idm.samples], np.float32).reshape(ns, 30),
         s_bad=np.array([x[4] for x in idm.samples], bool),
+        s_cover=np.array([x[5] for x in idm.samples], np.float32),
         online=dict(merged={int(k): int(v) for k, v in idm.merged.items()}, events=idm.events, remaps=idm.remaps,
-                    raw_ids=len(idm.all_raw_ids),
+                    raw_ids=len(idm.all_raw_ids), segmenter=resolved_segmenter(),
+                    segmenter_calls=idm.segmenter.calls if idm.segmenter else 0,
+                    segmenter_sec=round(idm.segmenter.seconds, 1) if idm.segmenter else 0.0,
                     seat_candidates={str(k): d.best_seat_candidate for k, d in idm.ids.items() if d.best_seat_candidate},
                     siglip_forward_passes=embedder.n_forward, siglip_crops=embedder.n_crops))
 
@@ -2230,7 +2337,7 @@ def config_snapshot() -> dict:
 
 
 def main() -> int:
-    global TRACKER, VLM_ENABLED, SIGLIP_MODEL, IDENTITY_MODE
+    global TRACKER, VLM_ENABLED, SIGLIP_MODEL, IDENTITY_MODE, SEGMENTER
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--video", required=True)
     ap.add_argument("--out", default=None, help="output directory (default: output/<video stem>)")
@@ -2242,6 +2349,9 @@ def main() -> int:
                     help=f"roster: learn the people from the whole video, then number them (two passes); "
                          f"online: decide frame by frame (default: {IDENTITY_MODE})")
     ap.add_argument("--no-vlm", action="store_true", help="skip Gemini labeling")
+    ap.add_argument("--segmenter", choices=["auto", "sam2", "none"], default=None,
+                    help=f"cut each person out with SAM 2 before taking appearance samples (default: {SEGMENTER}; "
+                         "auto = only with a GPU)")
     ap.add_argument("--reuse-detections", action="store_true",
                     help="reuse <out>/cache/<video>_identity_data.npz from an earlier run with the same detection "
                          "settings: skips detection, re-runs the identity step and pass 2 (e.g. after changing "
@@ -2273,6 +2383,7 @@ def main() -> int:
         log(f"[config] overrides: {overrides}")
     TRACKER = args.tracker or TRACKER
     IDENTITY_MODE = args.identity or IDENTITY_MODE
+    SEGMENTER = args.segmenter or SEGMENTER
     SIGLIP_MODEL = args.siglip or SIGLIP_MODEL
     if args.no_vlm:
         VLM_ENABLED = False
@@ -2349,7 +2460,7 @@ def main() -> int:
         try:
             final, tracklets, tr_final, roster_report = build_roster(
                 rec, p1["s_frame"], p1["s_raw"], p1["s_emb"].astype(np.float32), p1["s_col"], p1["s_bad"], fps,
-                frame_size=(W, H))
+                frame_size=(W, H), cover=p1.get("s_cover"))
             for i, tr in enumerate(tracklets):
                 tracklet_col[tr.rows] = i
             r = roster_report
@@ -2553,6 +2664,8 @@ def main() -> int:
             gemini_id_mismatch_flags=labeler.mismatch_flags if labeler else 0,
             gemini_ignored_ids=labeler.ignored_ids if labeler else 0,
             siglip_forward_passes=online["siglip_forward_passes"], siglip_crops=online["siglip_crops"],
+            person_masks=online.get("segmenter", "none"), person_mask_frames=online.get("segmenter_calls", 0),
+            person_mask_sec=online.get("segmenter_sec", 0.0),
             pass1_sec=round(p1["pass1_sec"], 1), reused_detections=bool(p1.get("reused")),
             wall_time_sec=round(time.time() - t0, 1),
         )
@@ -2593,6 +2706,9 @@ def main() -> int:
         log(f"  identity {'joins ' if roster_report else 'remaps'}            : {n_joins}"
             + (f"  ({by_rule})" if by_rule else "")
             + (f"; {summary['deferred_remaps']} temporary IDs merged" if merged and not roster_report else ""))
+        if summary["person_masks"] == "sam2":
+            log(f"  person masks (SAM 2)       : {summary['person_mask_frames']} sample frames, "
+                f"{summary['person_mask_sec']:.0f}s")
         log(f"  Gemini id_mismatch flags   : {summary['gemini_id_mismatch_flags']}")
         log(f"  failed Gemini calls        : {summary['gemini_failed']} / {summary['gemini_calls']} attempted"
             f"  [{vlm_status}]")

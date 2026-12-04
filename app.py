@@ -215,7 +215,7 @@ def _log_text(job: Path, n_frames: int, tail: int = 40) -> str:
 
 
 def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_gemini, overrides,
-            identity="roster"):
+            identity="roster", segmenter="auto"):
     empty = (None, None, [], None, None)
     if not video:
         yield ("Upload a video (or pick one from the folder list) first.", *empty)
@@ -262,7 +262,8 @@ def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_
         calib_note = "floor calibration: none (rough default; distances will be approximate)"
 
     cmd = [sys.executable, str(ROOT / "run_classroom.py"), "--video", str(src), "--out", str(out),
-           "--calib", str(calib), "--tracker", tracker, "--identity", identity or "roster"] + parse_overrides(overrides)
+           "--calib", str(calib), "--tracker", tracker, "--identity", identity or "roster",
+           "--segmenter", segmenter or "auto"] + parse_overrides(overrides)
     if max_seconds and max_seconds > 0:
         cmd += ["--max-seconds", str(max_seconds)]
     gemini_ready = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
@@ -277,6 +278,7 @@ def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_
     gemini = ("on" if use_gemini and gemini_ready else "off" if not use_gemini
               else "requested but no GEMINI_API_KEY is set: skipped")
     (job / "info.txt").write_text(f"job: {job.name}\n{calib_note}\nGemini: {gemini}\nidentity mode: {identity}\n"
+                                  f"person masks (SAM 2): {segmenter}\n"
                                   f"frames to process: {n_frames}\n"
                                   "You can close this tab: the job keeps running, and its zip appears under "
                                   "'Results from earlier runs' when it is done.\n\n")
@@ -345,6 +347,10 @@ def build_ui() -> gr.Blocks:
                          ("online: decide frame by frame (the earlier numbering)", "online")],
                         value="roster", label="Identity numbering",
                         info="roster keeps a person's number when they leave the frame and come back elsewhere")
+                    segmenter = gr.Radio(
+                        [("auto: on when there is a GPU (recommended)", "auto"), ("on", "sam2"), ("off", "none")],
+                        value="auto", label="Cut each person out with SAM 2 before comparing clothing",
+                        info="cleaner matching when people overlap; adds a little time on a GPU, a lot on CPU")
                     tracker = gr.Radio(["bytetrack", "botsort_reid"], value="bytetrack", label="Tracker")
                     use_gemini = gr.Checkbox(label="Gemini behavior labels (needs GEMINI_API_KEY)", value=True)
                     overrides = gr.Textbox(label="Advanced overrides (NAME=VALUE, comma separated)",
@@ -380,7 +386,7 @@ def build_ui() -> gr.Blocks:
         calib_img.select(on_click, [frame_state, pts_state], [calib_img, pts_state, calib_md])
         reset.click(on_reset, frame_state, [calib_img, pts_state, calib_md])
         run.click(run_job, [video_state, pts_state, width_m, depth_m, calib_file, max_seconds, tracker, use_gemini,
-                            overrides, identity], [log, annotated, skeleton, gallery, table, results])
+                            overrides, identity, segmenter], [log, annotated, skeleton, gallery, table, results])
         refresh.click(past_results, None, past).then(jobs_status, None, job_md)
         demo.load(past_results, None, past).then(jobs_status, None, job_md)
     return demo

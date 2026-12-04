@@ -57,6 +57,7 @@ python run_classroom.py --video input_videos/class.mp4 --max-seconds 30 --tracke
 | `--max-seconds N` | process only the first N seconds |
 | `--tracker bytetrack\|botsort_reid` | override `TRACKER` |
 | `--identity roster\|online` | override `IDENTITY_MODE`: `roster` (default) learns the people from the whole video first; `online` decides frame by frame (the earlier behaviour) |
+| `--segmenter auto\|sam2\|none` | cut each person out with SAM 2 before taking appearance samples (`SEGMENTER`; `auto` = only with a GPU) |
 | `--reuse-detections` | reuse `<out>/cache/<video>_identity_data.npz` from an earlier run with the same detection settings: skips detection and only redoes the identity step and pass 2 (e.g. after changing `ROSTER_*`, output or Gemini settings) |
 | `--calib FILE` | floor calibration JSON (default `<out>/floor_calib.json`) |
 | `--calibrate` | force interactive floor calibration |
@@ -244,7 +245,8 @@ the same time, and where each track ended and the next began.
      similar person **known to be different** from them (seen together for at least `ROSTER_NEG_MIN_SEC`). In a
      room of identical uniforms that raises the bar automatically; with distinct clothing it changes nothing;
    - **no rival:** nobody known to be different from one of the two may match the other nearly as well (within
-     `ROSTER_MARGIN`). Ambiguous cases stay separate, which gives a new number rather than a wrong one.
+     `ROSTER_MARGIN`) while also being a real candidate for that join under its own rule. Ambiguous cases stay
+     separate, which gives a new number rather than a wrong one.
 5. **Pieces without a usable look** (no clean crop: a sliver at the frame edge, or someone seen only behind another
    person, whose crops mix both looks) are placed by time and place instead: they join the tracklet the tracker
    itself continued, else an unambiguous handoff, else the only person last seen (or next seen) within `HIDDEN_SEC`
@@ -262,6 +264,26 @@ What the roster step cannot do:
 - repair a swap between two people who stay half hidden the whole time (no clean crops give evidence; this
   happened in a synthetic test on the aisle clip);
 - use faces, by design.
+
+### Person masks (SAM 2)
+
+With `SEGMENTER = "sam2"` (default `auto`: on whenever a GPU is available), pass 1 takes everyone's appearance
+sample together every `ROSTER_SAMPLE_SEC` and runs SAM 2 (`SAM_MODEL`, Ultralytics, box prompts from the pose
+detections) on those frames only. Each sample crop then keeps only that person's pixels (the rest is painted
+`MASK_FILL` grey), so the clothing embedding no longer mixes in the desk, the wall or whoever is in front. The part
+of the crop covered by the masks of people in front is stored with the sample and decides whether the crop counts
+as hidden. On a T4 GPU this adds roughly a SAM call per half second of video; on CPU about 2-3 s per call.
+
+Measured on the crowded shop-aisle clip (same detections, samples with and without masks):
+
+| | without masks | with SAM 2 masks |
+|---|---|---|
+| samples usable (not hidden) | 225 of 424 | 286 of 424 |
+| a person vs. themselves later in the same track: median / worst 5% | 0.914 / 0.861 | **0.961 / 0.947** |
+| two different people seen together: median / highest | 0.871 / 0.910 | **0.842 / 0.906** |
+
+The identical-vest pair (worker zone) also looks less alike with masks (0.935 -> 0.926). On uncrowded clips the
+masks change almost nothing. Every test clip gives the same people with and without masks.
 
 ## Online identity layer (pass 1, and `--identity online`)
 

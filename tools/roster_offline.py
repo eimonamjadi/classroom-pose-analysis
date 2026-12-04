@@ -127,7 +127,7 @@ def roster(a) -> dict:
     rec, fps = d["rec"], d["fps"]
     size = d["size"] if d.get("size") and min(d["size"]) > 0 else None
     final, tracklets, tr_final, rep = rc.build_roster(rec, d["s_frame"], d["s_raw"], d["s_emb"].astype(np.float32),
-                                                     d["s_col"], d["s_bad"], fps, frame_size=size)
+                                                     d["s_col"], d["s_bad"], fps, frame_size=size, cover=d["s_cover"])
     ref = np.array([rc.resolve_id(d["online"]["merged"], int(v)) for v in rec[:, rc.RC["online_id"]]])
     # reference IDs (online run) vs roster IDs, by detections
     pairs = Counter(zip(ref.tolist(), final.tolist()))
