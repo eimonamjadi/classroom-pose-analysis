@@ -20,13 +20,15 @@ All outputs (labels, radar, VLM tags, state cache, JSON log, CSVs) use the FINAL
 
 Privacy: no face recognition, names or biometric identification. Stable IDs are anonymous numbers that only
 exist within one video. The appearance embedding is computed on a body crop that excludes the head (clothing
-is the identity cue), and the VLM is instructed not to identify anyone.
+is the identity cue) and is not written to disk unless you ask (--keep-identity-data). The Gemini step is off unless
+you ask (--vlm), because it sends whole video frames, faces included, to Google; it is told not to identify anyone.
 
 Usage:
   python run_classroom.py --video input_videos/class.mp4 [--out output/class] [--max-seconds 30]
                           [--calib floor_calib.json] [--calibrate] [--tracker bytetrack|botsort_reid]
-                          [--identity roster|online] [--reuse-detections] [--no-vlm] [--set NAME=VALUE]
-Gemini needs GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment.
+                          [--identity roster|online] [--keep-identity-data] [--reuse-detections]
+                          [--vlm] [--set NAME=VALUE]
+Gemini is off unless you pass --vlm; it also needs GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment.
 """
 from __future__ import annotations
 
@@ -98,6 +100,7 @@ MIN_CROP_PX = 16                   # don't embed crops smaller than this (either
 MIN_ID_SEC = 1.0                   # summary also counts stable IDs visible at least this long (filters blips)
 
 # --- roster mode: learn the people in the whole video first, then number them (two passes) ---
+KEEP_IDENTITY_DATA = False         # save the clothing embeddings + detections to <out>/cache (--keep-identity-data)
 IDENTITY_MODE = "roster"           # "roster": learn the people from the whole video, then number them | "online":
                                    #   the frame-by-frame IDs (both run the same two passes)
 ROSTER_SAMPLE_SEC = 0.5            # pass 1 keeps an appearance sample (SigLIP + clothing colours) per track this often
@@ -141,7 +144,8 @@ MOVE_DEADBAND_M = 0.15             # distance travelled only counts steps larger
 MOVING_SPEED_MPS = 0.3             # per-ID summary: faster than this counts as moving
 
 # --- VLM (Gemini) ---
-VLM_ENABLED = True                 # also requires GEMINI_API_KEY / GOOGLE_API_KEY; --no-vlm disables
+VLM_ENABLED = False                # --vlm turns it on. It sends whole frames (faces visible) to Google's API;
+                                   # also requires GEMINI_API_KEY / GOOGLE_API_KEY
 GEMINI_MODEL = "gemini-3.8-flash"
 VLM_INTERVAL_SEC = 5.0             # seconds between labeled keyframes
 VLM_FIRST_SEC = 1.0                # first keyframe time (lets tracks settle)
@@ -2337,7 +2341,7 @@ def config_snapshot() -> dict:
 
 
 def main() -> int:
-    global TRACKER, VLM_ENABLED, SIGLIP_MODEL, IDENTITY_MODE, SEGMENTER
+    global TRACKER, VLM_ENABLED, SIGLIP_MODEL, IDENTITY_MODE, SEGMENTER, KEEP_IDENTITY_DATA
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--video", required=True)
     ap.add_argument("--out", default=None, help="output directory (default: output/<video stem>)")
@@ -2348,12 +2352,20 @@ def main() -> int:
     ap.add_argument("--identity", choices=["roster", "online"], default=None,
                     help=f"roster: learn the people from the whole video, then number them (two passes); "
                          f"online: decide frame by frame (default: {IDENTITY_MODE})")
-    ap.add_argument("--no-vlm", action="store_true", help="skip Gemini labeling")
+    vlm = ap.add_mutually_exclusive_group()
+    vlm.add_argument("--vlm", action="store_true",
+                     help="label roles and behavior with Gemini: sends whole video frames, faces included, to Google "
+                          "(off by default; needs GEMINI_API_KEY)")
+    vlm.add_argument("--no-vlm", action="store_true", help="skip Gemini labeling (the default)")
     ap.add_argument("--segmenter", choices=["auto", "sam2", "none"], default=None,
                     help=f"cut each person out with SAM 2 before taking appearance samples (default: {SEGMENTER}; "
                          "auto = only with a GPU)")
+    ap.add_argument("--keep-identity-data", action="store_true",
+                    help="save detections and clothing embeddings to <out>/cache/<video>_identity_data.npz, for "
+                         "--reuse-detections and tools/roster_offline.py (off by default: they describe how each "
+                         "person looks)")
     ap.add_argument("--reuse-detections", action="store_true",
-                    help="reuse <out>/cache/<video>_identity_data.npz from an earlier run with the same detection "
+                    help="reuse the file saved by an earlier run with --keep-identity-data and the same detection "
                          "settings: skips detection, re-runs the identity step and pass 2 (e.g. after changing "
                          "roster or output settings)")
     ap.add_argument("--siglip", default=None, help=f"SigLIP model id or local dir (default: {SIGLIP_MODEL})")
@@ -2385,8 +2397,9 @@ def main() -> int:
     IDENTITY_MODE = args.identity or IDENTITY_MODE
     SEGMENTER = args.segmenter or SEGMENTER
     SIGLIP_MODEL = args.siglip or SIGLIP_MODEL
-    if args.no_vlm:
-        VLM_ENABLED = False
+    if args.vlm or args.no_vlm:
+        VLM_ENABLED = args.vlm
+    KEEP_IDENTITY_DATA = KEEP_IDENTITY_DATA or args.keep_identity_data
 
     video = Path(args.video)
     out_dir = Path(args.out) if args.out else Path("output") / video.stem
@@ -2416,6 +2429,8 @@ def main() -> int:
     data_path = cache_dir / f"{video.stem}_identity_data.npz"
     signature = detection_signature(video, W, H, fps, max_frames, total)
     p1 = None
+    if args.reuse_detections and not data_path.exists():
+        log(f"[pass 1/2] {data_path} not found (it is only saved by a run with --keep-identity-data): detecting again")
     if args.reuse_detections and data_path.exists():
         p1 = load_identity_data(data_path, signature)
         if p1 is None:
@@ -2431,15 +2446,23 @@ def main() -> int:
     if p1 is None:
         p1 = run_pass1(video, cap, fps, W, H, max_frames, Hm, out_dir, cache_dir)
         p1["calibration"] = json.dumps(calib, sort_keys=True)
-        # an interrupted pass 1 is kept for inspection but never reused as if it covered the whole video
-        save_identity_data(data_path, p1, signature + ("|interrupted" if p1.get("interrupted") else ""), fps, W, H)
+        if KEEP_IDENTITY_DATA:
+            # an interrupted pass 1 is kept for inspection but never reused as if it covered the whole video
+            save_identity_data(data_path, p1, signature + ("|interrupted" if p1.get("interrupted") else ""), fps, W, H)
+        elif data_path.exists():   # left by an earlier run: it no longer matches this one
+            log(f"[privacy] {data_path} (clothing embeddings from an earlier run) is still there; delete it if you "
+                "don't need it")
+        elif not any(cache_dir.iterdir()):
+            cache_dir.rmdir()
     t0 = time.time() if p1.get("reused") else time.time() - p1["pass1_sec"]
     rec, n_frames, online = p1["rec"], p1["n_frames"], p1["online"]
     tracker_desc = p1["tracker_desc"]
 
-    labeler, vlm_status = None, "disabled (--no-vlm)" if args.no_vlm else ""
+    labeler, vlm_status = None, "off (turn on with --vlm)"
     if VLM_ENABLED:
         if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            log("[privacy] Gemini is on: one whole video frame every "
+                f"{VLM_INTERVAL_SEC:g} s, faces included, is sent to Google")
             labeler = GeminiLabeler()
             vlm_status = f"enabled ({GEMINI_MODEL})"
         else:

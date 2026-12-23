@@ -166,10 +166,8 @@ def _finish(job: Path) -> dict:
     (job / "log.txt").write_text((job / "info.txt").read_text() + (job / "run.log").read_text())
     zip_path = job / f"{job.name}_results.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        cache = [p for p in out.glob("cache/*_identity_data.npz")]
-        small = sum(p.stat().st_size for p in cache) <= 200 * 2 ** 20   # numbers only (no images): lets the IDs be re-tuned
-        for p in sorted(out.rglob("*")):
-            if p.is_file() and ("cache" not in p.relative_to(out).parts or (small and p in cache)):
+        for p in sorted(out.rglob("*")):   # never the cache folder: it can hold clothing embeddings of each person
+            if p.is_file() and "cache" not in p.relative_to(out).parts:
                 z.write(p, p.relative_to(out))
         z.write(job / "log.txt", "log.txt")
     result["zip"] = str(zip_path)
@@ -267,8 +265,7 @@ def run_job(video, pts, width_m, depth_m, calib_file, max_seconds, tracker, use_
     if max_seconds and max_seconds > 0:
         cmd += ["--max-seconds", str(max_seconds)]
     gemini_ready = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
-    if not use_gemini:
-        cmd.append("--no-vlm")
+    cmd.append("--vlm" if use_gemini else "--no-vlm")
 
     cap = cv2.VideoCapture(str(src))
     fps, n_frames = cap.get(cv2.CAP_PROP_FPS) or 30.0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -352,7 +349,9 @@ def build_ui() -> gr.Blocks:
                         value="auto", label="Cut each person out with SAM 2 before comparing clothing",
                         info="cleaner matching when people overlap; adds a little time on a GPU, a lot on CPU")
                     tracker = gr.Radio(["bytetrack", "botsort_reid"], value="bytetrack", label="Tracker")
-                    use_gemini = gr.Checkbox(label="Gemini behavior labels (needs GEMINI_API_KEY)", value=True)
+                    use_gemini = gr.Checkbox(
+                        label="Gemini behavior labels (needs GEMINI_API_KEY)", value=False,
+                        info="off by default: sends whole video frames, with faces visible, to Google")
                     overrides = gr.Textbox(label="Advanced overrides (NAME=VALUE, comma separated)",
                                            placeholder="ROSTER_SIM=0.94, MIN_SIM=0.88")
                 run = gr.Button("3. Run analysis", variant="primary")

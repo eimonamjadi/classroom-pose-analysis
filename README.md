@@ -2,9 +2,10 @@
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eimonamjadi/classroom-pose-analysis/blob/main/cloud/run_on_colab.ipynb)
 
-> **Branch `roster-mode`:** two-pass identities (people keep their number after leaving the frame and coming back
-> elsewhere). Try it on Colab with [this branch's notebook](https://colab.research.google.com/github/eimonamjadi/classroom-pose-analysis/blob/roster-mode/cloud/run_on_colab.ipynb)
-> (its `BRANCH` setting is `roster-mode`). The badge above opens the `main` version.
+> **Branch `sam3-rebuild`** (work in progress): the `roster-mode` pipeline with Gemini off by default and no clothing
+> embeddings on disk, plus the tools for testing a new tracking engine based on SAM 3. Run it on Colab with
+> [this branch's notebook](https://colab.research.google.com/github/eimonamjadi/classroom-pose-analysis/blob/sam3-rebuild/cloud/run_on_colab.ipynb).
+> The badge above opens the `main` version.
 
 Offline analysis of fixed-camera classroom video, in a single script (`run_classroom.py`).
 
@@ -27,7 +28,10 @@ person's number in the video is the same from their first frame to their last, a
 
 **Privacy.** No face recognition, names or biometric identification. Stable IDs are anonymous numbers that
 exist only within one video. The appearance embedding uses a body crop that starts at the shoulder line (the head
-is excluded), and Gemini is told not to identify anyone or describe facial features beyond "glasses yes/no".
+is excluded). These clothing embeddings stay in memory for the run and are not saved or put in the results zip,
+unless you ask with `--keep-identity-data`. Gemini labels are **off by default**, because they send whole video
+frames, with faces visible, to Google. When on, Gemini is told not to identify anyone or describe facial features
+beyond "glasses yes/no".
 
 ## Setup
 
@@ -36,7 +40,7 @@ pip install -r requirements.txt
 ```
 
 ```bash
-export GEMINI_API_KEY=...   # optional; without it the Gemini step is skipped and reported as disabled
+export GEMINI_API_KEY=...   # optional; only used when you also pass --vlm
 ```
 
 The YOLO weights (`yolo11m-pose.pt`) and SigLIP (`google/siglip-base-patch16-224`) download on first run. CUDA is used
@@ -58,10 +62,12 @@ python run_classroom.py --video input_videos/class.mp4 --max-seconds 30 --tracke
 | `--tracker bytetrack\|botsort_reid` | override `TRACKER` |
 | `--identity roster\|online` | override `IDENTITY_MODE`: `roster` (default) learns the people from the whole video first; `online` decides frame by frame (the earlier behaviour) |
 | `--segmenter auto\|sam2\|none` | cut each person out with SAM 2 before taking appearance samples (`SEGMENTER`; `auto` = only with a GPU) |
-| `--reuse-detections` | reuse `<out>/cache/<video>_identity_data.npz` from an earlier run with the same detection settings: skips detection and only redoes the identity step and pass 2 (e.g. after changing `ROSTER_*`, output or Gemini settings) |
+| `--keep-identity-data` | save the detections and clothing embeddings to `<out>/cache/<video>_identity_data.npz` for `--reuse-detections` and `tools/roster_offline.py`. Off by default: the embeddings describe how each person looks |
+| `--reuse-detections` | reuse the file saved by an earlier run with `--keep-identity-data` and the same detection settings: skips detection and only redoes the identity step and pass 2 (e.g. after changing `ROSTER_*`, output or Gemini settings) |
 | `--calib FILE` | floor calibration JSON (default `<out>/floor_calib.json`) |
 | `--calibrate` | force interactive floor calibration |
-| `--no-vlm` | skip Gemini |
+| `--vlm` | label roles and behavior with Gemini (off by default: sends whole frames, faces included, to Google) |
+| `--no-vlm` | skip Gemini (the default) |
 | `--siglip ID_OR_DIR` | SigLIP model id or local directory |
 | `--set NAME=VALUE` | override any tunable constant for this run, e.g. `--set MIN_SIM=0.88 --set SKELETON_BG=faded` (repeatable; constants derived from others, like `STATE_TTL_SEC`, are not recomputed) |
 
@@ -132,9 +138,10 @@ homography is written instead and a warning is printed. Edit it, because `MAX_DI
 - `<video>_trajectories_camera.png`: the same paths drawn over the first frame, in camera view.
 - `<video>_heatmap_floor.png`: where people spent their time on the floor.
 - `vlm_keyframes/`: the exact tagged JPEGs sent to Gemini, for auditing `id_mismatch` flags.
-- `cache/<video>_identity_data.npz`: pass 1's detections (boxes, keypoints), appearance embeddings and online
-  decisions, for `--reuse-detections` and `tools/roster_offline.py`. It holds numbers only, no images. The web app
-  puts it in the zip when it is under 200 MB.
+- `cache/<video>_identity_data.npz`: only with `--keep-identity-data`. Pass 1's detections (boxes, keypoints),
+  clothing embeddings and online decisions, for `--reuse-detections` and `tools/roster_offline.py`. It holds numbers
+  only, no images, but the embeddings describe how each person looks: delete it when you are done. The web app never
+  puts it in the zip.
 
 ## Web app: upload a video in the browser
 
@@ -145,7 +152,7 @@ homography is written instead and a warning is printed. Edit it, because `MAX_DI
 3. Press **Run analysis**.
 
 Under **Options** you can choose the identity numbering (`roster`, the default, or `online`), the tracker,
-Gemini on/off and tunable overrides. It shows live progress (step 1/2 detecting, step 2/2 drawing), then the
+Gemini labels (off by default) and tunable overrides. It shows live progress (step 1/2 detecting, step 2/2 drawing), then the
 annotated video, the skeleton video, the trajectory maps and the per-ID table, plus
 one zip with every output. Jobs run in the background, one at a time. You can close the tab after pressing Run, and
 the finished zip appears under **Results from earlier runs** when you come back.
@@ -192,7 +199,7 @@ The pipeline runs anywhere Python and (ideally) an NVIDIA GPU are available. On 
 than on CPU.
 
 - **Google Colab:** [open the notebook](https://colab.research.google.com/github/eimonamjadi/classroom-pose-analysis/blob/main/cloud/run_on_colab.ipynb) and pick a GPU runtime. Option A starts the web app above;
-  Option B processes a Google Drive folder of videos. Add the secret `GEMINI_API_KEY` for behavior labels. Outputs
+  Option B processes a Google Drive folder of videos. For behavior labels, add the secret `GEMINI_API_KEY` and turn Gemini on. Outputs
   go back to Drive. Colab can't open the click-to-calibrate window, so the notebook
   has a cell to enter the 4 floor points instead.
 - **Any cloud GPU VM** (Google Cloud, AWS, Azure, Lambda, RunPod, ...) with a recent NVIDIA driver:
@@ -200,7 +207,7 @@ than on CPU.
   ```bash
   git clone https://github.com/eimonamjadi/classroom-pose-analysis && cd classroom-pose-analysis
   pip install -r requirements.txt
-  export GEMINI_API_KEY=...
+  export GEMINI_API_KEY=...   # only for --vlm
   python run_classroom.py --video class.mp4 --out output/class --calib floor_calib.json
   ```
 
@@ -343,7 +350,8 @@ Start from `roster` in the events JSON (also printed by `tools/roster_offline.py
 - `different_people_similarity` (pairs seen together) vs `same_tracklet_halves_similarity`: how separable the
   people in this video are.
 
-Re-tune without detecting again: either re-run with `--reuse-detections --set NAME=VALUE`, or, faster:
+Re-tune without detecting again: run once with `--keep-identity-data`, then either re-run with
+`--reuse-detections --set NAME=VALUE`, or, faster:
 
 ```bash
 python tools/roster_offline.py roster --data output/class/cache/class_identity_data.npz --set ROSTER_SIM=0.93
@@ -405,7 +413,7 @@ Signs: Gemini `possible_swap` events, `appearance_drift` events, or a remap with
 #### Recalibrating `MIN_SIM` for your room
 
 Thresholds depend on the room, the clothing and the camera. To recalibrate:
-1. Run 30-60 s with `--no-vlm`.
+1. Run 30-60 s without `--vlm`.
 2. From `<video>_tracks.csv`, take crops of the same raw track at least 2 s apart, and crops of different
    tracks in the same frame.
 3. Embed them and compare the two similarity distributions.
