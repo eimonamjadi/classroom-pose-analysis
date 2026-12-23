@@ -6,6 +6,9 @@
 > embeddings on disk, plus the tools for testing a new tracking engine based on SAM 3. Run it on Colab with
 > [this branch's notebook](https://colab.research.google.com/github/eimonamjadi/classroom-pose-analysis/blob/sam3-rebuild/cloud/run_on_colab.ipynb).
 > The badge above opens the `main` version.
+>
+> To test which tracker keeps one number per person on your own videos (current tracker, SAM 2.1 or SAM 3), see
+> [docs/COMPARE_ENGINES.md](docs/COMPARE_ENGINES.md).
 
 Offline analysis of fixed-camera classroom video, in a single script (`run_classroom.py`).
 

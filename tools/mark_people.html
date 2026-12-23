@@ -1,0 +1,1237 @@
+<!doctype html>
+<!--
+Mark people: where is every head, once per second? Open this file by double-clicking it (Chrome, Edge, Firefox, Safari).
+
+Writes <video>_truth.csv (t,person,x,y,state), which tools/score_ids.py compares with the trackers. Positions are pixels
+of the full-size picture as it is displayed (phone rotation applied). People are anonymous numbers: P1, P2, ...
+
+One file, no libraries. The Content-Security-Policy line below makes the browser refuse every network request.
+
+How the data is kept (all times are whole milliseconds):
+  S.marks  {ms: {ok, p: {number: [x, y, state]}}}   what the person marked; ok = "all correct", only these go into the CSV
+  S.raw    {ms: {number: [x, y, headSize]}}         positions from a tracker's file, never changed after reading
+  S.ops    [[kind, a, b, from, to], ...]            joins, swaps and removals: done once on S.marks, and on every look at
+                                                    S.raw (so undo is cheap, also for an hour with 35 people)
+A moment without marks is shown as a copy of the marked moment before it, with the tracker's positions on top.
+Marks are never changed in place: every change makes new objects, and undo keeps the old ones.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline';
+  style-src 'unsafe-inline'; media-src blob:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mark people</title>
+<style>
+:root { color-scheme: light; --ink: #1d2430; --soft: #5b6675; --line: #d5dbe3; --bg: #f3f5f8; --card: #fff; --go: #1658c7;
+  --pick: #e9f0fc; --good: #e6f4ec; --warn: #fff3dc; --bad: #a3231c; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; color: var(--ink); background: var(--bg);
+  font: 15px/22px system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+button, input, textarea { font: inherit; color: inherit; }
+button { padding: 7px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); cursor: pointer;
+  white-space: nowrap; }
+button:hover:not(:disabled) { border-color: #8d9bb0; background: #f8fafc; }
+button:disabled { color: #9aa4b1; cursor: default; }
+button.main { background: var(--go); border-color: var(--go); color: #fff; font-weight: 600; }
+button.main:hover:not(:disabled) { background: #0f479f; }
+button.main:disabled { background: #a9bbd8; border-color: #a9bbd8; color: #fff; }
+:focus-visible { outline: 3px solid #7fb0ff; outline-offset: 1px; }
+kbd { padding: 1px 5px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; background: #f7f9fb;
+  color: var(--soft); font: 12px ui-monospace, Consolas, monospace; }
+input[type=text], textarea { padding: 6px 8px; border: 1px solid #b6c0cd; border-radius: 6px; background: #fff; }
+input[type=checkbox] { width: 16px; height: 16px; vertical-align: -3px; }
+.soft { color: var(--soft); }
+.small { font-size: 13px; line-height: 20px; }
+
+#setup { max-width: 760px; margin: 0 auto; padding: 28px 18px 60px; }
+#setup h1 { margin: 0 0 4px; font-size: 26px; line-height: 34px; }
+#setup h2 { margin: 0 0 6px; font-size: 17px; }
+#setup p { margin: 6px 0; }
+#setup section { margin-top: 14px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+#setup section.off { opacity: .5; }
+#setup section > :last-child { margin-bottom: 0; }
+#lock { padding: 8px 12px; border-radius: 8px; background: var(--good); color: #17603a; }
+.fields { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin: 8px 0; }
+.fields input { width: 84px; }
+#parts { width: min(400px, 100%); vertical-align: middle; resize: vertical; }
+.wrong { color: var(--bad) !important; }
+#videoBad { padding: 10px 14px; border-radius: 8px; background: #fdeceb; }
+#videoBad ol { margin: 6px 0; padding-left: 20px; }
+#again { padding: 10px 14px; border-radius: 8px; background: var(--pick); }
+#again button { margin: 6px 8px 0 0; }
+
+#work { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 312px; height: 100vh; height: 100dvh; }
+header { grid-column: 1 / 3; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; padding: 8px 14px;
+  border-bottom: 1px solid var(--line); background: var(--card); }
+#name, #kept { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#name { max-width: 34ch; font-weight: 600; }
+#kept { flex: 1; min-width: 0; }
+header .pair { margin-left: auto; }
+.pair { display: flex; gap: 6px; }
+#left { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#top { display: flex; border-bottom: 1px solid var(--line); }
+#note { flex: 1; display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: center; align-content: safe center; height: 54px;
+  padding: 4px 14px; overflow: auto; background: #eef3fb; }              /* fixed height: the picture must not move under the mouse */
+#note.good { background: var(--good); }
+#note.warn { background: var(--warn); color: #7a3a04; }
+#note.mode { background: #d6e4ff; font-weight: 600; }
+#note button { padding: 1px 10px; font-weight: 600; }
+#stage { position: relative; flex: 1; min-height: 200px; overflow: hidden; background: #14181f; }
+#vid { position: absolute; left: 0; top: 0; max-width: none; transform-origin: 0 0; }
+#ink { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+#zoom { flex: none; display: flex; gap: 4px; align-items: center; padding: 5px 14px 5px 8px; background: var(--card); }
+#zoom button { padding: 4px 11px; }
+#wait { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); padding: 4px 12px; border-radius: 20px;
+  background: #000b; color: #fff; pointer-events: none; }
+#bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 14px 4px; background: var(--card);
+  border-top: 1px solid var(--line); }
+#bar label { padding: 0 4px; white-space: nowrap; }
+#at { width: 92px; text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; }
+#next { min-width: 180px; }
+#play { min-width: 144px; }
+#timebox { padding: 4px 14px 8px; background: var(--card); }
+#time { display: block; width: 100%; height: 26px; cursor: pointer; }
+#legend { display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: center; }
+#legend i { display: inline-block; width: 11px; height: 11px; margin-right: 5px; border-radius: 3px; vertical-align: -1px; }
+#todo { margin-left: auto; padding: 1px 9px; }
+
+aside { display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--card); }
+#who { padding: 10px 12px 12px; border-bottom: 1px solid var(--line); }
+#whoname { display: flex; align-items: center; gap: 8px; min-height: 40px; font-size: 17px; font-weight: 700; }
+#whoname span { font-size: 13px; font-weight: 400; color: var(--soft); }
+#states { display: grid; grid-template-columns: repeat(3, 1fr); margin: 4px 0 8px; }
+#states button { margin-left: -1px; padding: 7px 4px; border-radius: 0; }
+#states button:first-child { margin: 0; border-radius: 7px 0 0 7px; }
+#states button:last-child { border-radius: 0 7px 7px 0; }
+#states button.on { background: #1d2f4d; border-color: #1d2f4d; color: #fff; }
+#states button.on kbd { border-color: #7587a6; background: none; color: #cfd9ea; }
+#acts { display: grid; gap: 5px; }
+#acts button { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 10px; }
+.dot { flex: none; width: 15px; height: 15px; border: 1.5px solid #222; border-radius: 50%; }
+#people { padding: 8px 12px 4px; font-weight: 600; }
+#list { flex: 1; min-height: 90px; display: grid; grid-template-columns: 1fr 1fr; gap: 3px; align-content: start;
+  overflow: auto; padding: 2px 10px 12px; }
+#list button { display: flex; gap: 6px; align-items: center; padding: 3px 7px; border-color: transparent; background: none; }
+#list button:hover { background: #eef2f7; }
+#list button.warn { background: var(--warn); }
+#list button.sel { border-color: var(--go); background: var(--pick); }
+#list span { margin-left: auto; font-size: 12px; color: var(--soft); }
+#list.many { grid-template-columns: 1fr 1fr 1fr; gap: 1px; padding: 2px 6px 8px; }
+#list.many button { gap: 4px; padding: 2px 4px; }
+#list.many .is-v { display: none; }
+#list .no { opacity: .6; }
+#list .no .dot { background: none !important; }
+
+dialog { max-width: min(660px, 94vw); max-height: 94vh; padding: 20px 22px; border: 0; border-radius: 12px; box-shadow: 0 12px 50px #0006; }
+dialog::backdrop { background: #1018; }
+dialog p { margin: 0 0 12px; }
+dialog .lines { white-space: pre-line; }
+dialog input { width: 120px; }
+.bts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.keys { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 6px 12px; align-items: baseline; margin: 0; }
+.keys dd { margin: 0; }
+.keys dt { white-space: nowrap; }
+
+@media (max-width: 1160px) {
+  #note { height: 76px; }
+}
+@media (max-width: 860px) {
+  #work { display: block; height: auto; }
+  #stage { flex: none; height: 52vh; min-height: 260px; }
+  #kept { display: none; }
+  #name { max-width: 22ch; }
+  aside { border: 0; border-top: 1px solid var(--line); }
+  #acts { grid-template-columns: 1fr 1fr; }
+  #list { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); }
+}
+@media (max-width: 560px) {
+  #acts { grid-template-columns: 1fr; }
+  #next { flex: 1; }
+  #top { flex-wrap: wrap; }
+  #note { flex-basis: 100%; }
+  .keys { grid-template-columns: auto 1fr; }
+}
+@media (max-height: 720px) and (min-width: 861px) {
+  #acts button { padding: 2px 10px; }
+  #who { padding: 4px 12px 8px; }
+}
+</style>
+</head>
+<body>
+
+<main id="setup">
+  <h1>Mark people</h1>
+  <p>You show where each person's head is, once per second. Your marks are then used to test how well a tracker keeps
+    one number per person. People only get numbers here: P1, P2, P3. Names are not needed.</p>
+  <p id="lock">Your video stays on this computer. It is not uploaded. This page is locked, so it cannot send anything.</p>
+
+  <section>
+    <h2>1. Choose the video</h2>
+    <input type="file" id="pickVideo" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi" aria-label="Choose the video">
+    <p id="videoInfo" class="soft">You can also drag the file onto this page.</p>
+    <div id="videoBad" hidden></div>
+    <div id="again" hidden>
+      <b>You marked this video before in this browser.</b>
+      <div id="againText"></div>
+      <button class="main" id="resume">Continue</button><button id="forget">Delete these marks</button>
+    </div>
+  </section>
+
+  <section id="step2" class="off">
+    <h2>2. Start from an earlier file <span class="soft">(optional)</span></h2>
+    <input type="file" id="pickCsv" accept=".csv,text/csv" disabled aria-label="Start from an earlier file">
+    <p id="csvInfo" class="soft">A file you saved here before (its name ends in _truth.csv), or a tracker's file (its name
+      often ends in _tracks.csv). With no file, you start with an empty picture.</p>
+  </section>
+
+  <section id="step3" class="off">
+    <h2>3. Choose the times</h2>
+    <div class="fields">
+      <label>Start <input type="text" id="t0" value="0:00" disabled></label>
+      <label>End <input type="text" id="t1" value="" disabled></label>
+      <label>Every <input type="text" id="step" value="1" inputmode="decimal" disabled style="width: 56px"> seconds</label>
+    </div>
+    <label>Only some parts? Type them here:
+      <textarea id="parts" rows="1" placeholder="5-15, 20-35   or   1:05-1:20" disabled></textarea></label>
+    <p id="planInfo" class="soft">&nbsp;</p>
+    <button id="start" class="main" disabled>Start marking</button>
+  </section>
+</main>
+
+<div id="work" hidden>
+  <header>
+    <span id="name"></span>
+    <span id="count" class="soft"></span>
+    <span id="kept" class="soft small"></span>
+    <span class="pair"><button id="times">Video and times</button>
+      <button id="help">Help and keys</button>
+      <button id="save" class="main">Save file</button></span>
+  </header>
+  <div id="left">
+    <div id="top">
+      <div id="note" role="status" aria-live="polite"></div>
+      <div id="zoom">
+        <button id="zout" title="Zoom out (key -)" aria-label="Zoom out">&minus;</button>
+        <button id="zfit" title="Show the whole picture (key 0)">Whole picture</button>
+        <button id="zin" title="Zoom in (key +)" aria-label="Zoom in">+</button>
+      </div>
+    </div>
+    <div id="stage">
+      <video id="vid" muted playsinline preload="auto" tabindex="-1"></video>
+      <canvas id="ink" aria-label="Video picture. Click a head to add a person, drag a dot to move it."></canvas>
+      <div id="wait" hidden>Loading the picture...</div>
+    </div>
+    <div id="bar">
+      <button id="prev" title="Left arrow key">&larr; Back</button>
+      <button id="next" class="main" title="Right arrow key">Next &rarr;</button>
+      <input type="text" id="at" aria-label="Time" title="Type a time and press Enter to go there">
+      <label title="Only checked moments go into the saved file"><input type="checkbox" id="ok"> Checked</label>
+      <span class="pair"><button id="play" title="From the moment before until 1 second after (Space bar)">Play around here</button>
+        <button id="slow" title="Shift + Space bar">Slowly</button></span>
+      <span class="pair"><button id="undo" title="Ctrl + Z">Undo</button>
+        <button id="redo" title="Ctrl + Y">Redo</button></span>
+    </div>
+    <div id="timebox">
+      <canvas id="time" role="img" aria-label="All moments. Click to go to one."></canvas>
+      <div id="legend" class="small soft">
+        <span><i style="background: #3fae6d"></i>checked</span>
+        <span><i style="background: #f0a020"></i>look again</span>
+        <span><i style="background: #c9d1dc"></i>not checked yet</span>
+        <label><input type="checkbox" id="ghosts" checked> Show where people were before</label>
+        <button id="todo" title="Key U">Next one not checked</button>
+      </div>
+    </div>
+  </div>
+  <aside>
+    <div id="who">
+      <div id="whoname"></div>
+      <div id="states">
+        <button data-do="v">Visible <kbd>V</kbd></button>
+        <button data-do="h">Hidden <kbd>H</kbd></button>
+        <button data-do="a">Away <kbd>A</kbd></button>
+      </div>
+      <div id="acts">
+        <button data-do="same" title="One person got two numbers: join them, at all times">Same person as... <kbd>M</kbd></button>
+        <button data-do="swap" title="Two people got each other's number">Swap numbers with... <kbd>S</kbd></button>
+        <button data-do="fresh" title="The number moved to another person">Somebody else from here <kbd>N</kbd></button>
+        <button data-do="rename" title="At all times">Change the number... <kbd>R</kbd></button>
+        <button data-do="del" title="Nobody is here">Remove here <kbd>Del</kbd></button>
+      </div>
+    </div>
+    <div id="people"></div>
+    <div id="list"></div>
+  </aside>
+</div>
+
+<dialog id="dlg"></dialog>
+
+<template id="helpText"><div>
+  <p class="lines"><b>How it works</b>
+1. At the first moment, click the middle of every head.
+2. Press the right arrow key. The dots are copied to the next moment. Drag the ones that moved.
+3. Go on to the end. Then press "Save file". Only checked moments go into the file.</p>
+  <p><b>Visible</b>: you see at least a part of the head.<br>
+    <b>Hidden</b>: the person is in the room, but the head is covered. Put the dot where the head should be.<br>
+    <b>Away</b>: the person is not in the picture. When they come back, click their number in the list.</p>
+  <p>Scroll on the picture to zoom in. Then drag an empty place to move the picture.</p>
+  <dl class="keys">
+    <dt><kbd>&rarr;</kbd></dt><dd>all correct, next</dd>
+    <dt><kbd>&larr;</kbd></dt><dd>back</dd>
+    <dt><kbd>U</kbd></dt><dd>next one not checked</dd>
+    <dt><kbd>Space</kbd></dt><dd>play (with Shift: slowly)</dd>
+    <dt><kbd>V</kbd> <kbd>H</kbd> <kbd>A</kbd></dt><dd>visible, hidden, away</dd>
+    <dt><kbd>Del</kbd></dt><dd>remove here</dd>
+    <dt><kbd>M</kbd></dt><dd>same person as...</dd>
+    <dt><kbd>S</kbd></dt><dd>swap numbers with...</dd>
+    <dt><kbd>N</kbd></dt><dd>somebody else from here</dd>
+    <dt><kbd>R</kbd></dt><dd>change the number</dd>
+    <dt><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></dt><dd>zoom in, out, whole picture</dd>
+    <dt><kbd>Shift</kbd> <kbd>&uarr;</kbd></dt><dd>move the dot a little</dd>
+    <dt><kbd>Ctrl</kbd> <kbd>Z</kbd></dt><dd>undo (<kbd>Y</kbd>: redo)</dd>
+    <dt><kbd>Ctrl</kbd> <kbd>S</kbd></dt><dd>save file</dd>
+  </dl>
+</div></template>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id), vid = $('vid'), ink = $('ink');
+const WORD = {v: 'visible', h: 'hidden', a: 'away'}, STATE = {visible: 'v', hidden: 'h', away: 'a'};
+const FORM = ['t0', 't1', 'step', 'parts'];   // the time fields on the first page
+const S = {marks: {}, raw: {}, ops: [], T: [], cur: 0, sel: null, file: null, W: 0, H: 0, dur: 0, step: 1000};
+const V = {s: 1, x: 0, y: 0, fit: true};      // view: picture pixel -> screen pixel is x * V.s + V.x
+const pointer = {x: null, y: null};
+let undo = [], redo = [], csv = null;         // csv: the starting file chosen on the first page
+let ready = false, busy = false, playing = false, want = null;             // ready: the right picture is on the screen
+let mode = null, msg = null, drag = null, dirty = false, saver = 0;
+
+const r1 = v => Math.round(v * 10) / 10, clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+const raf = () => new Promise(requestAnimationFrame), up = (a, b) => a - b;
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const median = a => a.length ? a.slice().sort(up)[a.length >> 1] : 0;
+const P = n => 'P' + n, plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`, people = n => n === 1 ? '1 person' : n + ' people';
+function hue(n) {                             // well apart for neighbouring numbers; blue is made lighter, to read black on it
+  const h = (n * 137.508 + 20) % 360, blue = Math.max(0, Math.cos((h - 250) * Math.PI / 180));
+  return `hsl(${h} 90% ${Math.min(79, [60, 74, 52][n % 3] + 17 * blue)}%)`;
+}
+const nearest = ms => S.T.reduce((b, t, i) => Math.abs(t - ms) < Math.abs(S.T[b] - ms) ? i : b, 0);
+
+function fmt(ms) {                            // 65500 -> 1:05.5
+  const s = Math.floor(ms / 1000), m = Math.floor(s / 60), two = v => String(v).padStart(2, '0');
+  const rest = String(Math.round(ms % 1000)).padStart(3, '0').replace(/0+$/, '');
+  return (m >= 60 ? `${Math.floor(m / 60)}:${two(m % 60)}` : m) + ':' + two(s % 60) + (rest && '.' + rest);
+}
+function parseTime(text) {                    // "65.5", "1:05.5" or "1:01:05" -> milliseconds, or NaN
+  const t = String(text).trim().replace(',', '.');
+  return /^(\d+:){0,2}\d+(\.\d+)?$/.test(t) ? Math.round(t.split(':').reduce((a, b) => a * 60 + +b, 0) * 1000) : NaN;
+}
+
+// ---------------------------------------------------------------- questions and messages
+function ask(text, buttons, input) {          // buttons: [[value, label], ...]; the last one is also Esc
+  const d = $('dlg'), row = document.createElement('div'), box = document.createElement('input');
+  const head = text instanceof Node ? text : Object.assign(document.createElement('p'), {textContent: text, className: 'lines'});
+  row.className = 'bts'; box.type = 'text';
+  d.replaceChildren(head, ...(input === undefined ? [] : [box]), row);
+  return new Promise(done => {
+    const end = v => { d.oncancel = null; d.close(); done(v && input !== undefined ? box.value : v); };
+    buttons.forEach(([v, label], i) => {
+      const b = document.createElement('button');
+      b.textContent = label; b.className = i ? '' : 'main'; b.onclick = () => end(v);
+      row.append(b);
+    });
+    box.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); end(buttons[0][0]); } };
+    d.oncancel = e => { e.preventDefault(); end(buttons.at(-1)[0]); };
+    d.showModal();
+    d.scrollTop = 0;
+    if (input !== undefined) { box.value = input; box.select(); }
+  });
+}
+function say(text, kind = 'good', acts = []) { // a message above the picture; it makes room for warnings after a while
+  const m = msg = {text, kind, acts};
+  drawNote();
+  setTimeout(() => { if (msg === m) { msg = null; drawNote(); } }, acts.length ? 15000 : 8000);
+}
+
+// ---------------------------------------------------------------- opening the video
+const once = (name, ms = 15000) => new Promise((ok, no) => {
+  const end = (f, v) => { clearTimeout(timer); vid.removeEventListener(name, yes); vid.removeEventListener('error', bad); f(v); };
+  const yes = () => end(ok), bad = () => end(no, new Error('video')), timer = setTimeout(() => end(no, new Error('slow')), ms);
+  vid.addEventListener(name, yes);
+  vid.addEventListener('error', bad);
+});
+let pictures = 0;                             // how many pictures the browser has really put on the screen
+const watch = () => vid.requestVideoFrameCallback?.(() => { pictures++; watch(); });
+watch();
+
+async function jump(sec) {                    // resolves when the picture of that time is really on the screen
+  const seen = pictures, seeked = once('seeked');
+  vid.currentTime = clamp(sec + .002, 0, Math.max(0, S.dur - .001));       // a hair later: never the frame before
+  await seeked;
+  const t = performance.now();                // no new picture arrives when it is the one already shown
+  while (vid.requestVideoFrameCallback && pictures === seen && performance.now() - t < 400) await raf();
+  await raf(); await raf();
+}
+
+async function isHevc(file) {
+  const read = async (a, b) => new TextDecoder('latin1').decode(await file.slice(a, b).arrayBuffer());
+  return /hvc1|hev1|dvh1|V_MPEGH/.test(await read(0, 2e6) + await read(Math.max(0, file.size - 6e6), file.size));
+}
+async function cannotPlay(file) {             // what to do about it, in plain words
+  const hevc = await isHevc(file).catch(() => false), box = document.createElement('div');
+  box.innerHTML = `<b>This browser cannot show this video. ${hevc ? 'It is in the HEVC format, which iPhones often use.'
+    : 'It may be damaged, or in a format this browser does not know.'} What you can do:</b><ol>
+    <li>Try another browser. On a Mac, open this page in Safari. On Windows, try Edge or Chrome.</li>
+    <li>Or make a copy of the video as "H.264 mp4". On a Mac: open it in QuickTime Player, choose File, then Export As, and
+      pick the original size. On Windows: use the free program HandBrake. Then choose the copy here.</li></ol>
+    <p>Keep the picture size the same. Give the same copy to the trackers too, so that the marks fit.</p>
+    <p>For your next videos, on the iPhone: Settings, Camera, Formats, Most Compatible.</p>`;
+  return box;
+}
+
+function setupOn(on) {
+  for (const id of ['pickCsv', 'start', ...FORM]) $(id).disabled = !on;
+  $('step2').classList.toggle('off', !on);
+  $('step3').classList.toggle('off', !on);
+}
+async function openVideo(file) {
+  if (S.T.length) keep();
+  if (dirty && S.kept === 'no' && await ask('Your marks are not in a file yet, and this browser cannot keep a copy. They are lost ' +
+    'when you open a video now. To save them, press "Go on marking" and then "Save file".',
+    [['stay', 'Keep my marks'], ['go', 'Open it, lose the marks'], [0, 'Cancel']]) !== 'go') { $('pickVideo').value = ''; return; }
+  Object.assign(S, {marks: {}, raw: {}, ops: [], T: [], cur: 0, sel: null, file: null, kept: ''});
+  undo = []; redo = []; csv = null; ready = dirty = false;
+  Object.entries({pickCsv: '', parts: '', t0: '0:00', t1: '', step: '1'}).forEach(([id, v]) => { $(id).value = v; });
+  $('again').hidden = $('videoBad').hidden = true;
+  $('csvInfo').textContent = CSV_HELP; $('start').textContent = 'Start marking';
+  setupOn(false);
+  $('videoInfo').textContent = 'Opening the video...';
+  URL.revokeObjectURL(vid.src);
+  try {
+    const loaded = once('loadeddata');
+    vid.src = URL.createObjectURL(file);
+    await loaded;
+    if (!vid.videoWidth) throw new Error('video');         // only the sound can be played
+    if (!isFinite(vid.duration)) {                         // some recorders do not write the length: look for the end
+      const end = once('seeked', 60000);
+      vid.currentTime = 1e9;
+      await end;
+    }
+  } catch (e) {
+    $('videoInfo').textContent = file.name;
+    $('videoBad').replaceChildren(await cannotPlay(file));
+    $('videoBad').hidden = false;
+    return;
+  }
+  Object.assign(S, {file, W: vid.videoWidth, H: vid.videoHeight, dur: isFinite(vid.duration) ? vid.duration : vid.currentTime});
+  vid.style.width = S.W + 'px'; vid.style.height = S.H + 'px';
+  const long = fmt(Math.floor(S.dur * 10) * 100);
+  $('videoInfo').textContent = `${file.name}: ${S.W} x ${S.H} pixels, ${long} long`;
+  $('t1').value = long;
+  setupOn(true); showPlan(); offerKept();
+}
+
+// ---------------------------------------------------------------- which moments
+function readPlan() {                         // -> {T, step, note} or {error}
+  const step = parseTime($('step').value), text = $('parts').value.trim(), end = S.dur * 1000 - 20, T = new Set();
+  let parts = [[parseTime($('t0').value), parseTime($('t1').value)]], note = '';
+  if (!(step >= 40)) return {error: '"Every ... seconds" must be a number, for example 1.'};
+  if (text) {
+    const bits = text.split(/[;,\n]/).map(s => s.trim()).filter(Boolean);
+    parts = bits.map(s => s.split(/\s*(?:-|\u2013|\u2014|to)\s*/).map(parseTime));
+    const wrong = parts.findIndex(p => p.length !== 2 || !(p[0] < p[1]));
+    if (wrong >= 0) return {error: `Not clear: "${bits[wrong]}". Write parts like this: 5-15, 20-35`};
+  } else if (!(parts[0][0] < parts[0][1])) return {error: 'The end must be later than the start. Write times like 0:30 or 30.'};
+  for (const [a, b] of parts) {
+    for (let t = a; t <= b + 1 && t <= end; t += step) T.add(t);
+    if (b > S.dur * 1000 + 1000) note = ` The video ends at ${fmt(Math.floor(S.dur) * 1000)}. Later times are left out.`;
+  }
+  for (const ms in csv && !csv.used && csv.marks || S.marks) T.add(+ms);   // never drop what is already marked
+  return T.size ? {T: [...T].sort(up), step, note} : {error: 'These times are after the end of the video.'};
+}
+function showPlan() {
+  const plan = readPlan(), long = plan.T?.length > 400;
+  for (const id of ['t0', 't1']) $(id).disabled = !S.file || !!$('parts').value.trim();
+  $('planInfo').textContent = plan.error || `That is ${plural(plan.T.length, 'moment')} to mark.${plan.note}` +
+    (long ? ' That is a lot. A few parts of 10 to 20 seconds are often enough to compare trackers.' : '');
+  $('planInfo').classList.toggle('wrong', !!plan.error);
+  $('start').disabled = !!plan.error || !S.file;
+}
+
+// ---------------------------------------------------------------- starting files (CSV)
+const CSV_HELP = $('csvInfo').textContent;
+async function eachRow(file, onRow, onShare) {             // streams, so a tracker's file of any length is fine
+  const reader = file.stream().getReader(), dec = new TextDecoder();
+  let tail = '', at = 0, head = null, sep = ',';
+  const line = l => {
+    l = l.trim();
+    if (!l) return;
+    if (!head) {
+      sep = !l.includes(',') && l.includes(';') ? ';' : ',';               // Excel in some countries writes 1,5;2,5
+      head = l.split(sep).map(s => s.replace(/"/g, '').trim());
+      return onRow(null, head);
+    }
+    let cells = l.split(sep);
+    if (l.includes('"')) {
+      cells = [];
+      l.replace(sep === ';' ? /(?:"((?:[^"]|"")*)"|([^;]*))(?:;|$)/g : /(?:"((?:[^"]|"")*)"|([^,]*))(?:,|$)/g,
+        (_, quoted, plain) => cells.push(quoted ?? plain));
+    }
+    onRow(sep === ';' ? cells.map(s => s.replace(',', '.')) : cells, head);
+  };
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    const lines = (tail + dec.decode(value, {stream: true})).split('\n');
+    tail = lines.pop();
+    lines.forEach(line);
+    onShare(`${Math.round(100 * (at += value.length) / file.size)}%`);
+  }
+  line(tail);
+}
+function kindOf(head) {
+  const has = (...names) => names.every(n => head.includes(n));
+  if (has('t', 'person', 'x', 'y', 'state')) return 'truth';
+  return has('t', 'x1', 'y1', 'x2', 'y2') && (has('stable_id') || has('id')) ? 'tracks' : null;
+}
+function numbers(ids, known, taken) {         // 3, "3.0" or "P3" -> 3; if any is something else, all are numbered anew
+  const all = [...ids].sort((a, b) => a - b || (a < b ? -1 : 1)), own = all.map(id => +/^P?(\d{1,3})(\.0*)?$/i.exec(id)?.[1]);
+  if (!known) return Object.fromEntries(all.map((id, i) => [id, own.every(n => n > 0) ? own[i] : i + 1]));
+  const num = {...known};                     // read again for other times: old numbers stay, new people get free ones
+  all.forEach((id, i) => {
+    if (id in num) return;
+    num[id] = own[i] > 0 && !taken.has(own[i]) ? own[i] : Math.max(0, ...taken) + 1;
+    taken.add(num[id]);
+  });
+  return num;
+}
+
+async function openCsv(file) {                // a first look: which kind, which times, does it fit this video
+  const rows = [], ids = new Set(), times = new Set();
+  let kind = null, col = {}, skipped = 0, far = 0;
+  csv = null;
+  const look = (c, head) => {
+    if (!c) {
+      kind = kindOf(head);
+      if (!kind) throw new Error('unknown file');
+      head.forEach((n, i) => { col[n] = i; });
+      return;
+    }
+    const num = n => parseFloat(c[col[n]]), t = num('t');
+    if (kind === 'tracks') {
+      if (!isFinite(t)) skipped++;
+      else { times.add(Math.round(t * 5) * 200); far = Math.max(far, num('x2') / S.W || 0, num('y2') / S.H || 0); }
+      return;
+    }
+    const x = num('x'), y = num('y'), state = STATE[c[col.state]?.trim()] || 'v', id = c[col.person]?.trim(), ms = Math.round(t * 1000);
+    if (!isFinite(t) || !id || state !== 'a' && !isFinite(x + y)) { skipped++; return; }
+    if (state !== 'a') far = Math.max(far, x / S.W, y / S.H);
+    ids.add(id); times.add(ms);
+    rows.push([ms, id, state === 'a' ? [null, null, state] : [r1(x), r1(y), state]]);
+  };
+  try { await eachRow(file, look, share => { $('csvInfo').textContent = `Reading the file: ${share}`; }); } catch (e) { kind = null; }
+  if (!kind || !times.size) {
+    $('csvInfo').textContent = 'This file cannot be used here. Choose a file saved by this page (_truth.csv) or a tracker\'s file.';
+    $('pickCsv').value = '';
+    return showPlan();
+  }
+  csv = {file, kind};
+  const all = [...times].sort(up), step = median(all.slice(1).map((t, i) => t - all[i])), runs = [[all[0], all[0]]];
+  if (kind === 'truth') {
+    const num = numbers(ids);
+    csv.marks = {};
+    for (const [ms, id, v] of rows) (csv.marks[ms] ??= {ok: 1, p: {}}).p[num[id]] = v;
+    if (step) $('step').value = step / 1000;
+  }
+  for (const t of all) if (t - runs.at(-1)[1] > (kind === 'truth' ? 3.5 * step : 3000)) runs.push([t, t]); else runs.at(-1)[1] = t;
+  const whole = runs.length === 1 && all[0] < 1500 && (kind === 'truth' || all.at(-1) > S.dur * 1000 - 1500);
+  if (kind === 'truth' && whole) $('t0').value = fmt(step ? all[0] % step : 0);        // or every moment would be there twice
+  $('parts').value = whole || all.length < 2 ? '' : runs.map(([a, b]) => `${fmt(a)}-${fmt(Math.max(b, a + step))}`).join(', ');
+  $('csvInfo').textContent = `${file.name}: ` + (kind === 'truth'
+    ? `${plural(all.length, 'marked moment')} and ${people(ids.size)}. Everything in it is kept.`
+    : 'a tracker\'s file. Its dots are only a start. Check every dot: a mistake that you leave in counts as the truth.') +
+    (skipped ? ` ${plural(skipped, 'line')} could not be read.` : '') +
+    (far > 1.03 ? ' Careful: the positions in this file do not fit in this picture. Is it from a copy with another size?' : '');
+  showPlan();
+}
+
+const FACE = ['nose', 'l_eye', 'r_eye', 'l_ear', 'r_ear'];
+function headOf(c, col) {                     // -> [x, y, head size]: middle of the good face points, else top-middle of the box
+  const [x1, y1, x2, y2] = ['x1', 'y1', 'x2', 'y2'].map(n => parseFloat(c[col[n]])), w = x2 - x1, h = y2 - y1;
+  const good = FACE.filter(f => c[col[f + '_conf']] >= .5), mean = k => good.reduce((sum, f) => sum + +c[col[f + k]], 0) / good.length;
+  const [x, y] = good.length >= 2 ? [mean('_x'), mean('_y')] : [(x1 + x2) / 2, y1 + Math.min(.28 * w, .22 * h)];
+  return [r1(clamp(x, 0, S.W)), r1(clamp(y, 0, S.H)), Math.round(Math.min(.4 * w, .35 * h))];
+}
+async function readTracks(table, T) {         // for every moment and person: the tracker's row nearest in time
+  const {file, num: known} = table, best = T.map(() => ({})), seen = new Set(), ids = new Set(), col = {}, raw = {};
+  await eachRow(file, (c, head) => {
+    if (!c) { head.forEach((n, i) => { col[n] = i; }); col.id = col.stable_id ?? col.id; return; }
+    const ms = parseFloat(c[col.t]) * 1000, id = c[col.id];
+    if (!id || !isFinite(ms) || !isFinite(parseFloat(c[col.x2]) + parseFloat(c[col.y2]))) return;
+    if (seen.size < 500) seen.add(Math.round(ms));
+    let lo = 0, hi = T.length - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (T[mid] < ms) lo = mid + 1; else hi = mid; }
+    for (const i of [lo - 1, lo]) {
+      const d = Math.abs(T[i] - ms);
+      if (d <= 500 && !(best[i][id]?.d <= d)) best[i][id] = {d, v: headOf(c, col)};
+    }
+  }, share => { $('planInfo').textContent = `Reading ${file.name}: ${share}`; });
+  const s = [...seen].sort(up), near = Math.max(120, 1.5 * median(s.slice(1).map((t, i) => t - s[i])));
+  best.forEach(row => { for (const id in row) if (row[id].d <= near) ids.add(id); });
+  const taken = [...Object.values(known || {}), ...everyone().all, ...S.ops.flatMap(op => [op[1], op[2]])];
+  const num = table.num = numbers(ids, known, new Set(taken));
+  best.forEach((row, i) => { for (const id in row) if (row[id].d <= near) (raw[T[i]] ??= {})[num[id]] = row[id].v; });
+  return raw;
+}
+
+async function start() {
+  const plan = readPlan(), fresh = csv && !csv.used;
+  if (plan.error) return showPlan();
+  if (!$('again').hidden) {                   // marks from another day are still in this browser: never drop them silently
+    const how = await ask('You marked this video before in this browser. Starting now replaces those marks.',
+      [['go', 'Continue with the earlier marks'], ['new', 'Replace them'], [0, 'Cancel']]);
+    if (how !== 'new') return how && $('resume').click();
+    $('again').hidden = true;
+  }
+  if (fresh && csv.marks && Object.keys(S.marks).length &&
+    !await ask('Replace the marks you have now with the marks in this file?', [[1, 'Yes, replace them'], [0, 'Cancel']])) return;
+  $('start').disabled = true;
+  let raw = null;
+  if (csv?.kind === 'tracks') try { raw = await readTracks(csv, plan.T); } catch (e) {     // changed or moved since it was chosen
+    $('csvInfo').textContent = `${csv.file.name} cannot be read any more. Was it changed or moved? Choose it again, or go on without it.`;
+    csv = null; $('pickCsv').value = '';
+    return showPlan();
+  }
+  if (fresh) { S.ops = []; S.raw = {}; undo = []; redo = []; }
+  if (fresh && csv.marks) { Object.assign(S, {marks: csv.marks, cur: 0, sel: null}); dirty = false; }
+  if (raw) S.raw = raw;
+  if (csv) csv.used = true;
+  const at = S.T[S.cur] ?? plan.T[0];
+  S.T = plan.T;
+  enter(plan.T, plan.step, nearest(at));
+}
+function enter(T, step, cur) {
+  Object.assign(S, {T, step, cur});
+  mode = msg = null; V.fit = true;
+  $('setup').hidden = true; $('work').hidden = false;
+  $('name').textContent = $('name').title = S.file.name;
+  refresh(); go(cur);
+}
+
+// ---------------------------------------------------------------- who is where
+const seen = v => v[2] !== 'h' && v[2] !== 'a';
+function apply([kind, a, b, from = 0, to = Infinity], ms, p, before) {     // one join / swap / drop on one moment
+  if (ms < from || ms > to || !(a in p || b in p)) return p;
+  const {[a]: A, [b]: B, ...rest} = p;
+  if (kind === 'swap') { if (A) rest[b] = A; if (B) rest[a] = B; }
+  if (kind === 'join') {                      // both there: keep the one that was seen, and not an untouched copy
+    const worth = (v, n) => !v ? -1 : 2 * seen(v) + (v.join() !== before?.[n]?.join());
+    rest[b] = worth(A, a) > worth(B, b) ? A : B;
+  }
+  return rest;                                // 'drop' has a = b: gone
+}
+const draft = ms => S.raw[ms] ? S.ops.reduce((p, op) => apply(op, ms, p), S.raw[ms]) : null;    // the tracker's positions
+const mark = i => S.marks[S.T[i]];
+function overlay(i, d) {                      // a moment without marks: a copy of the marks before it, then the tracker
+  let k = i - 1;
+  while (k >= 0 && !mark(k)) k--;
+  const p = {...mark(k)?.p};
+  for (const n in d) p[n] = [d[n][0], d[n][1], 'v'];
+  return p;
+}
+const view = i => mark(i)?.p || overlay(i, draft(S.T[i])), isOk = i => !!mark(i)?.ok;
+const follows = i => i > 0 && S.T[i] - S.T[i - 1] <= 1.5 * S.step;         // false where a new part starts
+const memo = f => {                           // computed again only after a change
+  let old = [], v;
+  return () => {
+    const now = [S.marks, S.ops, S.raw, S.T];
+    if (now.some((o, k) => o !== old[k])) { old = now; v = f(); }
+    return v;
+  };
+};
+const everyone = memo(() => {                 // all: numbers in use anywhere; marked: numbers in the marks
+  const all = new Set(), marked = new Set();
+  for (const ms in S.marks) for (const n in S.marks[ms].p) { all.add(+n); marked.add(+n); }
+  for (const ms in S.raw) for (const n in draft(ms)) all.add(+n);
+  return {all, marked};
+});
+const newNumber = () => Math.max(0, ...everyone().all) + 1;
+
+// Warnings compare people with their own usual movement, with head size and with the distance to their neighbour.
+const steps = memo(() => {                    // number -> how far this person moved between marked moments
+  const out = {};
+  S.T.forEach((_, i) => {
+    const p = mark(i)?.p, q = follows(i) && mark(i - 1)?.p;
+    if (p && q) for (const n in p) if (q[n] && p[n][0] !== null && q[n][0] !== null) (out[n] ??= []).push([i, dist(p[n], q[n])]);
+  });
+  for (const n in out) out[n].sorted = out[n].map(s => s[1]).sort(up);
+  return out;
+});
+function usual(n, i) {
+  const all = steps()[n] || [], s = all.length < 12 ? all.filter(e => e[0] !== i).map(e => e[1]).sort(up) : all.sorted;
+  return s.length ? Math.max(4 * s[s.length >> 1], 2.5 * s[Math.floor(s.length * .75)]) : 0;
+}
+function warnings(i) {                        // -> [{who, text, act: [label, function]}]
+  const p = view(i), q = follows(i) ? view(i - 1) : {}, boxes = draft(S.T[i]) || {}, diag = Math.hypot(S.W, S.H), out = [];
+  const shown = Object.keys(p).filter(n => p[n][0] !== null), was = Object.keys(q).filter(n => q[n][0] !== null);
+  const size = n => boxes[n]?.[2] || .022 * diag, moved = n => dist(p[n], q[n]);
+  const pairs = (list, f) => list.forEach((a, k) => list.slice(k + 1).forEach(b => f(a, b)));
+  pairs(shown, (a, b) => {
+    if (seen(p[a]) && seen(p[b]) && dist(p[a], p[b]) < .5 * Math.min(size(a), size(b)))
+      out.push({who: [a, b], text: `${P(a)} and ${P(b)} are in the same place. Are they one person?`,
+        act: ['Yes, one person', () => join(+a, +b)]});
+  });
+  const jumped = shown.filter(n => {
+    if (!was.includes(n) || moved(n) <= .4 * size(n)) return false;
+    const neighbour = Math.min(...was.filter(m => m !== n).map(m => dist(q[m], q[n])));
+    return moved(n) > Math.max(Math.min(.03 * diag, .5 * neighbour), usual(n, i));
+  });
+  const swapped = new Set();
+  pairs(jumped, (a, b) => {
+    if (dist(p[a], q[b]) + dist(p[b], q[a]) > .5 * (moved(a) + moved(b))) return;
+    swapped.add(a).add(b);
+    out.push({who: [a, b], text: `${P(a)} and ${P(b)} changed places. Did their numbers get mixed up?`,
+      act: ['Yes, swap them back', () => swap(+a, +b)]});
+  });
+  const far = jumped.filter(n => !swapped.has(n));
+  if (far.length) out.push({who: far, text: `${far.map(P).join(', ')} moved much more than usual. ` +
+    `Still the same ${far.length > 1 ? 'people' : 'person'}? If yes, go on.`});
+  return out;
+}
+const judged = new WeakMap();                 // marks of a moment -> {q: marks before it, odd: has a warning}
+function judge(i, again) {
+  if (!isOk(i)) return false;
+  const p = mark(i).p, q = mark(i - 1)?.p, old = judged.get(p);
+  if (!old || old.q !== q || again) judged.set(p, {q, odd: warnings(i).length > 0});
+  return judged.get(p).odd;
+}
+const allWarnings = memo(() => S.T.map((_, i) => judge(i)));               // so an edit only costs time for what is new
+
+// ---------------------------------------------------------------- changing marks
+function commit(what, change, joinLast) {     // every change goes through here, so undo knows all of them
+  const last = undo.at(-1), at = S.T[S.cur], together = joinLast && last?.what === what && last.at === at && Date.now() - last.when < 1200;
+  if (!together) undo.push({what, at, marks: S.marks, ops: S.ops, sel: S.sel});
+  undo.at(-1).when = Date.now();
+  if (undo.length > 300) undo.shift();
+  redo = []; msg = null; dirty = true;
+  Object.assign(S, change);
+  later(); refresh();
+}
+function travel(from, to, word) {
+  const s = ready && from.pop();
+  if (!s) return;
+  to.push({what: s.what, at: s.at, marks: S.marks, ops: S.ops, sel: S.sel});
+  Object.assign(S, {marks: s.marks, ops: s.ops, sel: s.sel});
+  const listed = new Set(S.T), more = Object.keys(s.marks).map(Number).filter(ms => !listed.has(ms));
+  if (more.length) {                          // the times were changed in between: marks that come back need their moments
+    const now = S.T[S.cur];
+    S.T = [...S.T, ...more].sort(up); S.cur = nearest(now);
+  }
+  dirty = true; later(); refresh(); go(nearest(s.at));
+  say(`${word}: ${s.what}, at ${fmt(s.at)}`);
+}
+const marksWith = (p, ok = +isOk(S.cur)) => ({...S.marks, [S.T[S.cur]]: {ok, p}});             // a change alone is not "checked"
+function put(n, value, what, joinLast) {
+  const p = {...view(S.cur)};
+  if (value) p[n] = value; else delete p[n];
+  commit(what, {marks: marksWith(p), sel: value ? n : null}, joinLast);
+}
+function run(op, what, sel) {                 // a join / swap / drop, on the marks and on the tracker's positions
+  const now = S.T[S.cur], d = draft(now), marks = {}, {[op[1]]: A, [op[2]]: B} = view(S.cur);
+  // two people in different places trade what is on the screen, also when the tracker lost one of them
+  const trade = op[0] === 'swap' && A && B && A[0] !== null && B[0] !== null && dist(A, B) > .04 * Math.hypot(S.W, S.H);
+  const here = op[3] === now && !S.marks[now], inDraft = here && d && !trade && (op[1] in d || op[2] in d);
+  let before;
+  for (const [ms, {ok, p}] of Object.entries(here && !inDraft ? marksWith(view(S.cur)) : S.marks)) {
+    marks[ms] = {ok, p: apply(op, +ms, p, before)};
+    before = p;
+  }
+  if (inDraft) marks[now] = {ok: 0, p: overlay(S.cur, apply(op, now, d))};
+  commit(what, {marks, ops: [...S.ops, op], sel});
+}
+async function join(a, b) {
+  [a, b] = [Math.max(a, b), Math.min(a, b)];  // the smaller number stays
+  const apart = S.T.filter(ms => {
+    const p = S.marks[ms]?.p || draft(ms) || {}, A = p[a], B = p[b];
+    return A && B && seen(A) && seen(B) && dist(A, B) > .04 * Math.hypot(S.W, S.H);
+  });
+  if (apart.length && !await ask(`${P(b)} and ${P(a)} are both visible, in different places, at ` +
+    `${plural(apart.length, 'moment')} (first at ${fmt(apart[0])}). So they look like two people. Join them anyway?`,
+    [[1, `Join them as ${P(b)}`], [0, 'Cancel']])) return;
+  run(['join', a, b], `${P(a)} is the same person as ${P(b)}`, b);
+  say(`${P(a)} is now ${P(b)}, at all times.`);
+}
+async function swap(a, b) {
+  const now = S.T[S.cur], used = ms => { const p = S.marks[ms]?.p || draft(ms); return p && (a in p || b in p); };
+  const how = !S.T.slice(S.cur + 1).some(used) ? 'on' : await ask(`Swap ${P(a)} and ${P(b)}`,
+    [['on', `From ${fmt(now)} to the end`], ['one', `Only at ${fmt(now)}`], [0, 'Cancel']]);
+  if (!how) return;
+  run(['swap', a, b, now, ...(how === 'one' ? [now] : [])], `Swap ${P(a)} and ${P(b)}`, b);
+  say(`${P(a)} and ${P(b)} are swapped${how === 'one' ? ' at this moment only' : ` from ${fmt(now)} on`}.`);
+}
+function split(a) {                           // the number went over to another person: a new number from here on
+  const b = newNumber(), now = S.T[S.cur];
+  run(['swap', a, b, now], `${P(a)} becomes ${P(b)}`, b);
+  say(`From ${fmt(now)} on, this person is ${P(b)}. If ${P(a)} is still there, click ${P(a)} in the list.`);
+}
+async function rename(a) {
+  const text = await ask(`New number for ${P(a)}, at all times. Use a number, not a name.`, [[1, 'Change'], [0, 'Cancel']], a);
+  const b = +(/^\s*p?\s*(\d{1,3})\s*$/i.exec(text)?.[1] || 0);
+  if (!text || b === a) return;
+  if (!b) return say('Please use a number from 1 to 999. Names are not stored here.', 'warn');
+  if (everyone().all.has(b)) {
+    const how = await ask(`${P(b)} is already in use.`,
+      [['swap', `Swap ${P(a)} and ${P(b)} at all times`], ['join', 'They are the same person'], [0, 'Cancel']]);
+    if (how !== 'swap') return how && join(a, b);
+  }
+  run(['swap', a, b], `Change ${P(a)} to ${P(b)}`, b);
+}
+function remove(n) {
+  const all = () => { run(['drop', n, n], `Remove ${P(n)} at all times`, null); say(`${P(n)} is removed at all times.`); };
+  put(n, null, `Remove ${P(n)}`);
+  say(`${P(n)} is removed at this moment.`, 'good', everyone().all.has(n) ? [[`Remove ${P(n)} at all times`, all]] : []);
+}
+function act(what) {                          // the buttons and keys for the chosen person
+  if (!ready) return;
+  const n = S.sel, now = n && view(S.cur)[n];
+  if (n === null) return say('First click a dot, or a person in the list.', 'warn');
+  if (!now && ['swap', 'fresh', 'del'].includes(what)) return;
+  if (what === 'v' || what === 'h') {
+    if (now && now[0] !== null) put(n, [now[0], now[1], what], `${P(n)} ${WORD[what]}`);
+    else { mode = {kind: 'place', n, state: what}; refresh(); }
+  } else if (what === 'a') put(n, [null, null, 'a'], `${P(n)} away`);
+  else if (what === 'del') remove(n);
+  else if (what === 'fresh') split(n);
+  else if (what === 'rename') rename(n);
+  else { mode = {kind: what, n}; refresh(); }
+}
+function choose(n) {                          // a click on a dot or on a person in the list
+  const m = mode;
+  if (m && m.kind !== 'place') {              // "same person as..." or "swap numbers with...": this is the other person
+    if (m.n === n) return;
+    mode = null; refresh();
+    return m.kind === 'same' ? join(m.n, n) : swap(m.n, n);
+  }
+  S.sel = n; mode = null; refresh();
+}
+
+// ---------------------------------------------------------------- moving through time
+function go(i) {
+  want = clamp(i, 0, S.T.length - 1); mode = msg = null;
+  if (playing) playing = false; else show();               // the loop in play() ends and then calls show()
+}
+async function show() {                       // the dots only change together with the picture
+  if (busy) return;
+  busy = true; ready = false;
+  const slow = setTimeout(() => { $('wait').hidden = false; }, 250);
+  try {
+    while (want !== null) { const i = want; want = null; await jump(S.T[i] / 1000); S.cur = i; }
+    ready = true;
+  } catch (e) {
+    want = null;
+    if (e.message === 'slow') say('The picture did not load in time.', 'warn', [['Try again', () => go(S.cur)]]);
+    else ask(await cannotPlay(S.file), [[0, 'Close']]);
+  }
+  clearTimeout(slow);
+  $('wait').hidden = true; busy = false;
+  later(); refresh();
+}
+function next(repeat) {
+  if (!ready && !playing || repeat && !isOk(S.cur)) return;                // holding the key never skips unchecked moments
+  const p = view(S.cur);
+  if (!isOk(S.cur) && Object.keys(p).length) commit('Next', {marks: marksWith(p, 1)});
+  if (S.cur === S.T.length - 1) finish(); else go(S.cur + 1);
+}
+function toUnchecked() {
+  const n = S.T.length, i = [...Array(n).keys()].map(k => (S.cur + 1 + k) % n).find(k => !isOk(k));
+  if (i === undefined) say('Every moment is checked. You can save the file.'); else go(i);
+}
+async function finish() {
+  const open = S.T.filter((_, i) => !isOk(i)).length, odd = allWarnings().filter(Boolean).length;
+  const how = !open
+    ? await ask('Done. Every moment is checked. Save the file now.' +
+      (odd ? `\n${plural(odd, 'moment')} ${odd === 1 ? 'is' : 'are'} orange in the bar below the picture. You can look at them again.` : ''),
+      [['save', 'Save file'], [0, 'Close']])
+    : await ask(`This is the last moment. ${plural(open, 'moment')} ${open === 1 ? 'is' : 'are'} not checked yet.`,
+      [['open', 'Go to one not checked'], ['save', 'Save what I have'], [0, 'Close']]);
+  if (how === 'open') toUnchecked(); else if (how) save();
+}
+async function play(rate) {                   // a short piece: from the moment before until 1 second after
+  if (playing) { playing = false; return; }
+  if (!ready) return;
+  playing = true; ready = false; mode = null; refresh();
+  const t = S.T[S.cur] / 1000;
+  try {
+    await jump(Math.max(0, t - clamp(S.step / 1000, 1, 5)));
+    vid.playbackRate = rate;
+    if (playing) await vid.play();
+    while (playing && !vid.ended && vid.currentTime < t + 1) { await raf(); draw(); }
+  } catch (e) { /* show() below reports a video that broke */ }
+  vid.pause(); playing = false; want ??= S.cur; show();
+}
+
+// ---------------------------------------------------------------- saving
+async function save() {
+  const p = S.T.length && view(S.cur), rows = [], who = new Set();
+  let n = 0;
+  if (!p || $('dlg').open) return;
+  if (ready && !isOk(S.cur) && Object.keys(p).length) {
+    const how = await ask(`Is everybody right at the moment on the screen (${fmt(S.T[S.cur])})?`,
+      [['yes', 'Yes, save it too'], ['no', 'No, leave it out'], [0, 'Cancel']]);
+    if (!how) return;
+    if (how === 'yes') commit('Checked', {marks: marksWith(p, 1)});
+  }
+  S.T.forEach((ms, i) => {
+    const m = isOk(i) ? Object.entries(mark(i).p) : [];
+    for (const [k, [x, y, state]] of m) { who.add(k); rows.push([(ms / 1000).toFixed(3), P(k), x ?? '', y ?? '', WORD[state]].join()); }
+    n += m.length > 0;
+  });
+  if (!n) return say('There is nothing to save yet. Click on the heads first.', 'warn');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([['t,person,x,y,state', ...rows, ''].join('\n')], {type: 'text/csv'}));
+  a.download = S.file.name.replace(/\.[^.]*$/, '') + '_truth.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  dirty = false; later(); refresh();
+  const left = S.T.filter((_, i) => mark(i) && !isOk(i)).length;
+  say(`Saved: ${n} of ${plural(S.T.length, 'moment')}, ${people(who.size)}. The file is in your Downloads folder. Its name ends in _truth.csv.` +
+    (left ? ` Not in the file: ${plural(left, 'moment')} that you changed but did not check.` : ''));
+}
+
+// A copy stays in this browser after every change. Only the differences between moments are stored, to fit its limit.
+const slot = () => `mark_people:${S.file.name}:${S.file.size}`;
+function pack(all, inner) {                   // {ms: {number: [x, y, s]}} -> {ms: "3:10,20,v;5:"} ("5:" = 5 is gone)
+  const out = {};
+  let last = {};
+  for (const ms in all) {
+    const p = inner(all[ms]), now = {}, diff = [];
+    for (const n in p) { now[n] = p[n].join(); if (now[n] !== last[n]) diff.push(`${n}:${now[n]}`); }
+    for (const n in last) if (!(n in now)) diff.push(n + ':');
+    out[ms] = diff.join(';'); last = now;
+  }
+  return out;
+}
+function unpack(all) {
+  const out = {}, num = v => v === '' ? null : +v;
+  let p = {};
+  for (const ms in all) {
+    p = {...p};
+    for (const e of all[ms].split(';').filter(Boolean)) {
+      const [n, v] = e.split(':'), [x, y, s] = v.split(',');
+      if (v) p[n] = [num(x), num(y), isNaN(s) ? s : +s]; else delete p[n];
+    }
+    out[ms] = p;
+  }
+  return out;
+}
+function keep() {
+  clearTimeout(saver); saver = 0;
+  if (!S.file || !S.kept && !Object.keys(S.marks).length && !S.ops.length) return;
+  const data = {v: 1, when: Date.now(), dirty, T: S.T, step: S.step, cur: S.cur, ops: S.ops, form: FORM.map(id => $(id).value),
+    open: Object.keys(S.marks).filter(ms => !S.marks[ms].ok), marks: pack(S.marks, m => m.p), raw: pack(S.raw, p => p)};
+  const store = d => { try { localStorage.setItem(slot(), JSON.stringify(d)); return true; } catch (e) { return false; } };
+  const was = S.kept;
+  S.kept = store(data) || store({...data, raw: {}}) ? 'yes' : 'no';        // too big: at least the marks
+  if (S.kept === 'no' && was !== 'no') say('This browser cannot keep a copy of your marks. Press "Save file" often.', 'warn');
+  drawTop();
+}
+const later = () => { saver ||= setTimeout(keep, 400); };
+function offerKept() {                        // marks from an earlier day in this browser
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(slot())); } catch (e) { /* this browser keeps nothing */ }
+  if (d?.v !== 1) return;
+  const n = Object.keys(d.marks).length - d.open.length, when = new Date(d.when).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
+  $('againText').textContent = `${plural(n, 'moment')} checked. Last change: ${when}.`;
+  $('resume').onclick = () => {
+    const marks = unpack(d.marks);
+    for (const ms in marks) marks[ms] = {ok: d.open.includes(ms) ? 0 : 1, p: marks[ms]};
+    Object.assign(S, {marks, raw: unpack(d.raw), ops: d.ops, kept: 'yes'});
+    dirty = d.dirty; csv = null;
+    FORM.forEach((id, k) => { $(id).value = d.form[k]; });
+    $('again').hidden = true;
+    enter(d.T, d.step, d.cur);
+  };
+  $('forget').onclick = async () => {
+    if (!await ask('Delete the marks kept in this browser for this video? A file you saved is not touched.',
+      [[1, 'Delete them'], [0, 'Cancel']])) return;
+    localStorage.removeItem(slot());
+    $('again').hidden = true;
+  };
+  $('again').hidden = false;
+}
+
+// ---------------------------------------------------------------- drawing
+function refresh() {
+  if ($('work').hidden) return;
+  drawTop(); drawPanel(); drawNote(); drawTime(); draw();
+}
+function drawTop() {
+  const done = S.T.filter((_, i) => isOk(i)).length, ok = isOk(S.cur), last = S.cur === S.T.length - 1;
+  const move = last ? 'finish' : 'next \u2192', plain = last ? 'Finish' : 'Next \u2192';
+  $('count').textContent = `${done} of ${S.T.length} checked`;
+  $('kept').textContent = S.kept === 'no' ? 'This browser cannot keep a copy. Save the file often.'
+    : dirty ? 'A copy is kept in this browser. Not in a file yet.' : S.kept ? 'Saved to a file.' : '';
+  $('at').value = fmt(S.T[S.cur]);
+  $('ok').checked = ok; $('ok').disabled = !ready;
+  $('prev').disabled = !S.cur; $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
+  $('next').textContent = ok || !Object.keys(view(S.cur)).length ? plain : 'All correct, ' + move;
+  $('play').textContent = playing ? 'Stop' : 'Play around here';
+}
+function drawPanel() {
+  const p = view(S.cur), n = S.sel, all = [...new Set([...Object.keys(p).map(Number), ...everyone().marked])].sort(up);
+  const warned = new Set(ready ? warnings(S.cur).flatMap(w => w.who.map(Number)) : []);
+  const count = s => Object.values(p).filter(v => v[2] === s).length, focus = document.activeElement?.dataset?.n;
+  $('whoname').innerHTML = n === null ? '<span>Click a dot or a person in the list to choose a person.</span>'
+    : `<i class="dot" style="background:${hue(n)}"></i>${P(n)}<span>${p[n] ? '' : 'not marked at this moment'}</span>`;
+  for (const b of document.querySelectorAll('[data-do]')) {
+    b.disabled = n === null || !p[n] && ['swap', 'fresh', 'del'].includes(b.dataset.do);
+    b.classList.toggle('on', p[n]?.[2] === b.dataset.do);
+  }
+  $('people').textContent = Object.keys(p).length ? 'People: ' + ['v', 'h', 'a'].filter(count).map(s => `${count(s)} ${WORD[s]}`).join(', ')
+    : 'People: nobody yet';
+  $('list').className = all.length > 20 ? 'many' : '';
+  $('list').innerHTML = all.map(k => {
+    const look = [k === n && 'sel', warned.has(k) && 'warn', (!p[k] || p[k][2] === 'a') && 'no'].filter(Boolean).join(' ');
+    return `<button data-n="${k}" class="${look}"><i class="dot" style="background:${hue(k)}"></i><b>${P(k)}</b>` +
+      `<span class="is-${p[k]?.[2]}">${p[k] ? WORD[p[k][2]] : 'not here'}</span></button>`;
+  }).join('');
+  if (focus) $('list').querySelector(`[data-n="${focus}"]`)?.focus();
+}
+function hint(p) {                            // the one thing to do now
+  const other = 'Click the dot, or the number in the list.';
+  if (playing) return `Playing a short piece. Then the picture of ${fmt(S.T[S.cur])} comes back.`;
+  if (mode?.kind === 'place') return `Click where ${P(mode.n)} is now.`;
+  if (mode?.kind === 'same') return `Who is the same person as ${P(mode.n)}? ${other}`;
+  if (mode) return `Who should swap numbers with ${P(mode.n)}? ${other}`;
+  if (isOk(S.cur)) return Object.keys(p).length ? 'This moment is checked. You can still change it.' : 'Nobody is marked here.';
+  if (!Object.keys(p).length) return 'Click on every head in the picture. Each click adds a person.';
+  if (mark(S.cur)) return S.cur || draft(S.T[S.cur]) ? 'When everybody is right, press the right arrow key.'
+    : 'Click the other heads too. Drag a dot to correct it. When everybody is right, press the right arrow key.';
+  if (draft(S.T[S.cur])) return 'These dots come from the tracker. Drag every wrong dot to the head. Then press the right arrow key.';
+  if (follows(S.cur)) return 'The dots are copied from the moment before. Drag the ones that moved. Then press the right arrow key.';
+  return `A new part starts here. The dots are copied from ${fmt(S.T[Math.max(0, S.cur - 1)])}. Check that everybody has the right number.`;
+}
+function drawNote() {                         // one line above the picture: a question, a message, a warning or a hint
+  if (!S.T.length) return;
+  const warn = ready ? warnings(S.cur) : [], cancel = ['Cancel', () => { mode = null; refresh(); }];
+  let now = {text: hint(view(S.cur)), kind: '', acts: []};
+  if (mode) now = {...now, kind: 'mode', acts: [cancel]};
+  else if (msg) now = msg;
+  else if (warn.length) {
+    const more = warn.length > 1 ? ` (And ${warn.length - 1} more.)` : '';
+    now = {text: warn[0].text + more, kind: 'warn', acts: warn[0].act ? [warn[0].act] : []};
+  }
+  $('note').className = now.kind;
+  $('note').replaceChildren(now.text, ...now.acts.map(([label, f]) => {
+    const b = document.createElement('button');
+    b.textContent = label; b.onclick = f;
+    return b;
+  }));
+}
+function sharp(c) {                           // clears a canvas and gives it as many dots as the screen really has
+  const {width: w, height: h} = c.getBoundingClientRect(), r = window.devicePixelRatio || 1, x = c.getContext('2d');
+  const W = Math.round(w * r), H = Math.round(h * r);
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  x.setTransform(W / w || 1, 0, 0, H / h || 1, 0, 0);
+  x.clearRect(0, 0, w, h);
+  return [x, w, h];
+}
+function drawTime() {
+  const [x, w, h] = sharp($('time')), n = S.T.length, warn = allWarnings(), cell = w / n, gap = cell > 5 ? 1 : 0;
+  warn[S.cur] = judge(S.cur, true);
+  const bar = (i, color, min) => { x.fillStyle = color; x.fillRect(i * cell, 5, Math.max(cell - gap, min), h - 10); };
+  for (let i = 0; i < n; i++) bar(i, isOk(i) ? '#3fae6d' : '#c9d1dc', .5);
+  for (let i = 0; i < n; i++) if (warn[i]) bar(i, '#f0a020', 2);
+  x.fillStyle = '#5b6675';
+  for (let i = 1; i < n; i++) if (!follows(i)) x.fillRect(i * cell - 1.5, 2, 2, h - 4);
+  x.strokeStyle = '#1d2430'; x.lineWidth = 2.5;
+  x.strokeRect(clamp(S.cur * cell, 1, w - 7), 2, Math.max(cell - gap, 5), h - 4);
+}
+
+const sx = x => x * V.s + V.x, sy = y => y * V.s + V.y;                    // picture -> screen
+function limits() {                           // keeps the picture in the middle of the frame; returns the scale that shows all
+  const {width: w, height: h} = ink.getBoundingClientRect(), all = Math.min(w / S.W, h / S.H), r = devicePixelRatio || 1;
+  if (V.fit || V.s <= all) { V.s = all; V.fit = true; }
+  const inside = (v, room, size) => V.fit ? (room - size) / 2 : clamp(v, room / 2 - size, room / 2);
+  V.x = Math.round(inside(V.x, w, S.W * V.s) * r) / r;     // browsers start drawing a video at a whole screen dot
+  V.y = Math.round(inside(V.y, h, S.H * V.s) * r) / r;
+  return all;
+}
+function zoom(f, x, y) {                      // around a point on the screen, else the chosen person, else the middle
+  const {width: w, height: h} = ink.getBoundingClientRect(), p = view(S.cur)[S.sel], all = limits();
+  if (x == null) [x, y] = p && p[0] !== null ? [sx(p[0]), sy(p[1])] : [w / 2, h / 2];
+  const s = clamp(V.s * f, all, Math.max(8, all * 8));
+  V.x = x - (x - V.x) * s / V.s; V.y = y - (y - V.y) * s / V.s; V.s = s; V.fit = s <= all;
+  draw();
+}
+function between(i, t) {                      // while playing: people slide between their marked positions
+  const p = view(i), b = t > S.T[i] ? i + 1 : i, a = b - 1, out = {...p};
+  if (!follows(b) || b > i && !mark(b) && !draft(S.T[b])) return p;
+  const A = view(a), B = view(b), f = clamp((t - S.T[a]) / (S.T[b] - S.T[a]), 0, 1), mix = (u, v) => u + f * (v - u);
+  for (const n in p) if (A[n] && B[n] && A[n][0] !== null && B[n][0] !== null) out[n] = [mix(A[n][0], B[n][0]), mix(A[n][1], B[n][1]), p[n][2]];
+  return out;
+}
+function draw() {
+  if ($('work').hidden || !S.T.length) return;
+  limits();
+  vid.style.transform = `translate(${V.x}px, ${V.y}px) scale(${V.s})`;
+  const [g] = sharp(ink), p = playing ? between(S.cur, vid.currentTime * 1000) : {...view(S.cur)};
+  if (drag?.n && drag.moved) p[drag.n] = [drag.x, drag.y, p[drag.n][2]];
+  g.font = '600 12px system-ui, sans-serif'; g.textBaseline = 'middle'; g.lineJoin = 'round';
+  if ($('ghosts').checked && follows(S.cur) && !playing) drawBefore(g, p);
+  const warned = new Set(ready ? warnings(S.cur).flatMap(w => w.who) : []);
+  g.globalAlpha = busy ? .5 : 1;
+  for (const n of Object.keys(p).sort((a, b) => (a == S.sel) - (b == S.sel))) if (p[n][0] !== null) drawPerson(g, n, p[n], warned.has(n));
+}
+function ring(g, x, y, r, color, wide, dash = []) {
+  g.setLineDash(dash); g.lineWidth = wide; g.strokeStyle = color;
+  g.beginPath(); g.arc(x, y, r, 0, 7); g.stroke(); g.setLineDash([]);
+}
+function drawPerson(g, n, [px, py, state], warned) {
+  const x = sx(px), y = sy(py), hidden = state === 'h', label = P(n) + (hidden ? ' hidden' : ''), w = g.measureText(label).width + 8;
+  const box = (color, m) => { g.fillStyle = color; g.fillRect(x - w / 2 - m, y - 29 - m, w + 2 * m, 15 + 2 * m); };
+  const dot = (color, r) => { g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); };
+  if (warned) ring(g, x, y, 16, '#ff9d00', 3.5);
+  if (n == S.sel) { ring(g, x, y, 12, '#000', 5); ring(g, x, y, 12, '#fff', 3); }
+  ring(g, x, y, 8, '#000', 4.4); ring(g, x, y, 8, hue(n), 2.6, hidden ? [4, 3.5] : []);
+  dot('#000', 2.6); dot(hue(n), 1.6);
+  box('#000', 1); box(hidden ? '#e4e8ee' : hue(n), 0);
+  g.fillStyle = '#000'; g.fillText(label, x - w / 2 + 4, y - 21);
+}
+function drawBefore(g, p) {                   // faint: where people were at the moment before, with a line to where they are now
+  const q = view(S.cur - 1);
+  g.globalAlpha = .7;
+  for (const n in q) {
+    const now = p[n]?.[0] != null ? [sx(p[n][0]), sy(p[n][1])] : null, x = sx(q[n][0]), y = sy(q[n][1]);
+    if (q[n][0] === null || now && dist(now, [x, y]) < 12) continue;
+    for (const [color, wide] of [['#000', 3.4], [hue(n), 1.6]]) {
+      ring(g, x, y, 6, color, wide);
+      if (now) { g.beginPath(); g.moveTo(x, y); g.lineTo(...now); g.stroke(); }
+    }
+    const label = 'was ' + P(n), left = x - g.measureText(label).width / 2;
+    g.lineWidth = 3; g.strokeStyle = '#000'; g.strokeText(label, left, y + 25); g.fillStyle = hue(n); g.fillText(label, left, y + 25);
+  }
+  g.globalAlpha = 1;
+}
+
+// ---------------------------------------------------------------- mouse and touchpad on the picture
+const spot = e => { const r = ink.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+const inPicture = (x, y) => [r1(clamp(x, 0, S.W)), r1(clamp(y, 0, S.H))];
+function dotAt(x, y) {
+  const near = Object.entries(view(S.cur)).filter(([, v]) => v[0] !== null).map(([n, v]) => [dist([sx(v[0]), sy(v[1])], [x, y]), +n]);
+  const best = near.sort((a, b) => a[0] - b[0])[0];
+  return best?.[0] < 14 ? best[1] : null;
+}
+ink.onpointerdown = e => {
+  if (e.button || !ready) return;
+  const [x, y] = spot(e), n = mode?.kind === 'place' ? null : dotAt(x, y);
+  ink.setPointerCapture(e.pointerId);
+  drag = {n: mode ? null : n, hit: n, x0: x, y0: y, vx: V.x, vy: V.y, from: view(S.cur)[n], moved: false};
+  if (drag.n) { S.sel = n; refresh(); }
+};
+ink.onpointermove = e => {
+  const [x, y] = spot(e);
+  Object.assign(pointer, {x, y});
+  if (!drag) { ink.style.cursor = !ready ? 'progress' : !dotAt(x, y) ? 'crosshair' : mode ? 'pointer' : 'grab'; return; }
+  if (!drag.moved && dist([x, y], [drag.x0, drag.y0]) < (drag.n ? 2 : 4)) return;
+  drag.moved = true; ink.style.cursor = 'grabbing';
+  if (drag.n) [drag.x, drag.y] = inPicture(drag.from[0] + (x - drag.x0) / V.s, drag.from[1] + (y - drag.y0) / V.s);
+  else { V.x = drag.vx + x - drag.x0; V.y = drag.vy + y - drag.y0; }
+  draw();
+};
+ink.onpointerup = e => {
+  const d = drag, m = mode, [x, y] = spot(e).map((v, k) => (v - [V.x, V.y][k]) / V.s);
+  const inside = x >= 0 && y >= 0 && x <= S.W && y <= S.H;
+  drag = null;
+  if (!d || !ready || d.moved && !d.n) return draw();
+  if (d.n) return d.moved ? put(d.n, [d.x, d.y, d.from[2]], `Move ${P(d.n)}`) : draw();
+  if (d.hit) return choose(d.hit);
+  if (m && (m.kind !== 'place' || !inside)) return;
+  mode = null;
+  if (m) put(m.n, [...inPicture(x, y), m.state], `Place ${P(m.n)}`);
+  else if (inside) { const n = newNumber(); put(n, [...inPicture(x, y), 'v'], `Add ${P(n)}`); }
+  else { S.sel = null; refresh(); }
+};
+ink.onpointercancel = () => { drag = null; draw(); };
+ink.onpointerleave = () => { pointer.x = pointer.y = null; };
+ink.addEventListener('wheel', e => {          // a mouse wheel, two fingers or a pinch on a touchpad
+  e.preventDefault();
+  const turn = clamp(e.deltaY * [1, 30, 300][e.deltaMode], -120, 120);
+  if (!drag) zoom(Math.exp(-turn * (e.ctrlKey ? .012 : .0025)), ...spot(e));
+}, {passive: false});
+
+// ---------------------------------------------------------------- buttons and keys
+function nudge(key) {                         // one screen pixel
+  const p = view(S.cur)[S.sel], [dx, dy] = {ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowDown: [0, 1], ArrowUp: [0, -1]}[key];
+  if (ready && p && p[0] !== null) put(S.sel, [...inPicture(p[0] + dx / V.s, p[1] + dy / V.s), p[2]], `Move ${P(S.sel)}`, true);
+}
+const doUndo = () => travel(undo, redo, 'Taken back'), doRedo = () => travel(redo, undo, 'Done again');
+const showHelp = () => { const box = $('helpText').content.firstElementChild.cloneNode(true); ask(box, [[0, 'Close']]); };
+const wholePicture = () => { V.fit = true; draw(); }, zoomKey = f => () => zoom(f, pointer.x, pointer.y), doing = what => () => act(what);
+const KEYS = {ArrowRight: e => next(e.repeat), ArrowLeft: () => go((want ?? S.cur) - 1), Home: () => go(0), End: () => go(S.T.length - 1),
+  ' ': e => play(e.shiftKey ? .35 : 1), u: toUnchecked, v: doing('v'), h: doing('h'), a: doing('a'), Delete: doing('del'), Backspace: doing('del'),
+  m: doing('same'), s: doing('swap'), n: doing('fresh'), r: doing('rename'), '+': zoomKey(1.4), '=': zoomKey(1.4), '-': zoomKey(1 / 1.4),
+  0: wholePicture, '?': showHelp, Escape: () => { if (!mode) S.sel = null; mode = msg = null; refresh(); }};
+document.addEventListener('keydown', e => {
+  if ($('work').hidden || $('dlg').open || drag || e.altKey || e.target.matches('input[type=text]')) return;
+  let k = e.key.length === 1 ? e.key.toLowerCase() : e.key, f = KEYS[k];
+  if (/^[^\x00-\x7f]$/.test(k) && /^Key/.test(e.code)) { k = e.code[3].toLowerCase(); f = KEYS[k]; }    // other alphabets
+  if (k === ' ' && e.target.matches('button, input')) return;
+  if (e.ctrlKey || e.metaKey) f = {z: e.shiftKey ? doRedo : doUndo, y: doRedo, s: save}[k];
+  else if (e.shiftKey && /^Arrow/.test(k)) f = () => nudge(k);
+  if (f) { e.preventDefault(); f(e); }
+});
+document.addEventListener('click', e => {     // so that Space plays again after a click on a button; done before the
+  if (e.detail && e.target.closest('button')) document.activeElement.blur();             // button acts, or a question loses its focus
+}, true);
+Object.entries({start, prev: () => go(S.cur - 1), next: () => next(), play: () => play(1), slow: () => play(.35), todo: toUnchecked, save: () => save(),
+  help: showHelp, undo: doUndo, redo: doRedo, zin: () => zoom(1.4), zout: () => zoom(1 / 1.4), zfit: wholePicture,
+}).forEach(([id, f]) => { $(id).onclick = f; });
+$('times').onclick = () => {
+  keep();
+  playing = false; $('work').hidden = true; $('setup').hidden = false;
+  $('start').textContent = 'Go on marking';
+  showPlan();
+};
+$('ok').onchange = e => {
+  const ok = +e.target.checked;
+  commit(ok ? 'Checked' : 'Not checked', {marks: marksWith(view(S.cur), ok)});
+  e.target.blur();
+};
+$('ghosts').onchange = e => { draw(); e.target.blur(); };
+$('at').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
+$('at').onchange = e => { const t = parseTime(e.target.value); if (t >= 0) go(nearest(t)); else drawTop(); };
+const momentAt = e => {
+  const r = $('time').getBoundingClientRect();
+  return clamp(Math.floor((e.clientX - r.left) / r.width * S.T.length), 0, S.T.length - 1);
+};
+$('time').onclick = e => go(momentAt(e));
+$('time').onpointermove = e => { $('time').title = fmt(S.T[momentAt(e)]); };
+document.querySelector('aside').onclick = e => {
+  const b = e.target.closest('button'), n = +b?.dataset.n, p = n && view(S.cur)[n], picking = mode && mode.kind !== 'place';
+  if (b?.dataset.do) return act(b.dataset.do);
+  if (!n || !ready) return;
+  choose(n);
+  if (picking) return;
+  if (!p || p[0] === null) { mode = {kind: 'place', n, state: 'v'}; return refresh(); }          // back again: where?
+  const {width: w, height: h} = ink.getBoundingClientRect(), x = sx(p[0]), y = sy(p[1]);
+  if (x < 10 || y < 10 || x > w - 10 || y > h - 10) { V.x += w / 2 - x; V.y += h / 2 - y; draw(); }
+};
+for (const id of FORM) $(id).oninput = showPlan;
+$('pickVideo').onchange = e => e.target.files[0] && openVideo(e.target.files[0]);
+$('pickCsv').onchange = e => e.target.files[0] && openCsv(e.target.files[0]);
+document.ondragover = e => e.preventDefault();
+document.ondrop = async e => {                // a dropped file must never replace this page
+  e.preventDefault();
+  const files = [...e.dataTransfer.files], table = files.find(f => /\.csv$/i.test(f.name)), film = files.find(f => f !== table);
+  if ($('setup').hidden) return;
+  if (film) await openVideo(film);
+  if (table && S.file) openCsv(table); else if (table) $('videoInfo').textContent = 'Choose the video first, then this file.';
+};
+new ResizeObserver(() => { if (S.T.length && !$('work').hidden) { draw(); drawTime(); } }).observe($('stage'));
+addEventListener('pagehide', () => { if (saver) keep(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && saver) keep(); });
+addEventListener('beforeunload', e => { if (saver) keep(); if (dirty && S.kept === 'no') e.preventDefault(); });
+</script>
+</body>
+</html>
